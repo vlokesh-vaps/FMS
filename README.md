@@ -1,0 +1,165 @@
+# Paperforge & VAPS AI Document Intelligence (`FMS_PDF`)
+
+A unified, **strictly stateless** document-processing platform built with **FastAPI**, **React + TypeScript + Vite + Tailwind CSS**, **LangGraph**, **PyMuPDF**, **pdf2docx**, **PaddleOCR**, and **Redis**, designed for standalone use and secure iframe embedding inside **VAPS FMS** (`https://fmsstagging.vapstech.com:5008/ai`).
+
+---
+
+## 1. Workspaces & Features
+
+### A. PDF Tools (`/`)
+18 tools organized into 5 categories with a 5-stage workflow (Upload → Configure → Real Progress Timeline → Result → Error Recovery):
+- **Organize**: Merge PDF (with reordering), Split PDF, Organize PDF
+- **Optimize**: Compress PDF
+- **Convert**: PDF to Word (`pdf2docx`), PDF to Excel (`find_tables()`), PDF to PowerPoint, PDF to JPG, Images to PDF, Word/Excel/PowerPoint to PDF (LibreOffice headless in Docker + PyMuPDF fallback)
+- **Edit**: Edit PDF, Watermark PDF, Page Numbers
+- **Security**: Sign PDF, Protect PDF (AES-256), Unlock PDF
+
+### B. AI Document Intelligence (`/ai`)
+**Core AI Suite (6 Features):**
+1. **AI Document Comparison** (`POST /api/v1/comparison/compare`) — PDF/DOCX deterministic + semantic diff, similarity %, report export.
+2. **AI Data Extraction** (`POST /api/v1/extraction/extract`, `/bulk`) — PDF/DOCX/Images + PaddleOCR, custom templates, Excel/CSV/JSON export with page & confidence.
+3. **AI Document Proofreading** (`POST /api/v1/proofreading/correct`, `/export`) — Grammar, spelling, punctuation, business tone, accept/reject suggestions, DOCX/PDF export.
+4. **AI Smart Document Classification** (`POST /api/v1/classification/classify`, `/bulk`) — Document type, department, category, tags, confidence, folder recommendations (read-only; never auto-moves FMS files).
+5. **AI Sensitive Data Detection & Redaction** (`POST /api/v1/redaction/detect`, `/apply`) — Aadhaar (Verhoeff), PAN, phone, email, bank account, IFSC, addresses, custom patterns; permanent PyMuPDF redaction + metadata scrub + verification pass.
+6. **AI Document Generation** (`POST /api/v1/generation/create`, `/export`) — Letters, notices, circulars, reports, minutes, HR docs, policies; editable live preview + DOCX/PDF export without fabricating company info or signatures.
+
+**Document Utilities (4 Retained Features):**
+7. **AI Document Summary** (`POST /api/v1/summary/summarize`) — Fast synchronous path for files `<= 5 MB`, async for larger files.
+8. **AI Ask My Documents** (`POST /api/v1/ask/index`, `/query`) — Stateless Q&A chat on 1–5 uploaded documents with page citations.
+9. **AI Text-to-Speech** (`POST /api/v1/tts/synthesize`) — Google open-source `gTTS` MP3 audio in English & Indian languages.
+10. **AI Document Translation** (`POST /api/v1/translation/translate`) — Indian-language **DOCX-only** translation via **Azure AI Translator** (`centralindia`) or **Google Open Source** (`deep-translator`).
+
+---
+
+## 2. Stateless & Multi-ERP Architecture (~10 ERPs)
+
+- **Zero Persistent User/Document Data**: No login, no sessions, no chat history DB, no permanent file storage. Temporary files live in per-tenant/per-job directories under `AI_DOC_TEMP_DIR` and are deleted on completion and swept every 60 seconds (`AI_DOC_TEMP_SWEEP_INTERVAL_SECONDS=60`).
+- **Tenant Isolation & Rate Limiting**: Short-lived FMS JWT validation (`iss`, `aud`, `exp`, `mi_id`, `allowed_features`), tenant-bound HMAC download tokens, and per-tenant sliding-window rate limits (`AI_DOC_TENANT_RPM=60`, `AI_DOC_TENANT_MAX_CONCURRENT=5`, `AI_DOC_GLOBAL_HEAVY_CONCURRENCY=8`).
+- **LLM Resilience**: Groq primary LLM (`AI_DOC_GROQ_API_KEY`) with transient `429`/`503` backoff and automatic failover to **OpenRouter** (`AI_DOC_LLM_FALLBACK_PROVIDER=openrouter`, `nvidia/nemotron-3.5-lightning:free` with reasoning enabled).
+
+---
+
+## 3. Project Structure
+
+```text
+FMS_PDF/
+├── app/
+│   ├── main.py                  # FastAPI entrypoint (same-origin, CSP frame-ancestors, 60s temp sweeper)
+│   ├── config.py                # Paperforge settings
+│   ├── pdf_ops.py / advanced_ops.py / jobs.py / storage.py
+│   ├── static/ai/               # Built React + Vite + Tailwind frontend bundle
+│   └── ai/
+│       ├── config.py            # AI_DOC_* settings
+│       ├── schemas.py           # Pydantic models
+│       ├── router.py            # Combined /api/v1/* AI routers
+│       ├── api/                 # summary, ask, comparison, extraction, proofreading, classification, redaction, generation, tts, translation, jobs
+│       ├── services/            # Feature services, parser, PaddleOCR wrapper
+│       ├── agents/              # Groq + OpenRouter fallback LLM provider
+│       ├── security/            # FMS JWT validation, signed download tokens, per-tenant rate limiter
+│       ├── utils/               # Stateless temp job workspace & TTL cleanup
+│       └── workers/             # Async Redis (TTL-only) ephemeral job coordinator
+├── frontend/                    # React + TypeScript + Vite + Tailwind UI
+├── tests/                       # Paperforge + AI feature, security, cleanup, and 10-ERP concurrency tests
+├── docker-compose.yml           # Redis (healthchecked) + Paperforge/AI (127.0.0.1:8010:8000, 4 workers, tmpfs)
+├── Dockerfile                   # Multi-stage Node 22 + Python 3.12 + LibreOffice + PaddleOCR
+├── .env.example
+└── requirements.txt
+```
+
+---
+
+## 4. Run Locally (Development)
+
+### 1. Configure Environment
+```powershell
+Copy-Item .env.example .env
+# Edit .env and set AI_DOC_GROQ_API_KEY, AI_DOC_LLM_FALLBACK_API_KEY, AI_DOC_AZURE_TRANSLATOR_KEY, etc.
+```
+
+### 2. Backend
+```powershell
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --reload-dir app --port 8010
+```
+
+### 3. Frontend Build
+```powershell
+cd frontend
+npm.cmd install
+npm.cmd run build
+cd ..
+```
+
+Open `http://localhost:8010/` (PDF Tools) or `http://localhost:8010/ai` (AI Document Intelligence).
+
+---
+
+## 5. Run with Docker Compose (Production behind Host Nginx)
+
+`docker-compose.yml` runs ephemeral `redis` (with healthcheck) and `paperforge` (4 Uvicorn workers, PaddleOCR, LibreOffice, `tmpfs` `/tmp/ai_doc_jobs`) bound to `127.0.0.1:8010:8000` for your host Nginx reverse proxy (`/etc/nginx/sites-available/fms` on port `5008` SSL):
+
+```powershell
+docker compose up --build -d
+```
+
+---
+
+## 6. VAPS FMS Iframe Integration
+
+```html
+<iframe
+  id="vaps-ai-frame"
+  src="https://fmsstagging.vapstech.com:5008/ai"
+  width="100%"
+  height="900"
+  frameborder="0"
+  style="border: 0; width: 100%; display: block;"
+></iframe>
+
+<script>
+  const AI_ORIGIN = "https://fmsstagging.vapstech.com:5008";
+  const iframe = document.getElementById("vaps-ai-frame");
+
+  window.addEventListener("message", (event) => {
+    if (event.origin !== AI_ORIGIN) return;
+    const { type, payload } = event.data || {};
+    if (type === "APPLICATION_READY") {
+      iframe.contentWindow.postMessage(
+        {
+          type: "INIT_APPLICATION",
+          correlationId: crypto.randomUUID(),
+          payload: {
+            token: "<SHORT_LIVED_FMS_JWT>",
+            miId: "<TENANT_MI_ID>",
+            userId: "<USER_ID>",
+            allowedFeatures: [
+              "comparison", "extraction", "proofreading", "classification",
+              "redaction", "generation", "summary", "ask", "tts", "translation"
+            ],
+            theme: "light",
+            language: "en"
+          }
+        },
+        AI_ORIGIN
+      );
+    } else if (type === "RESIZE_REQUESTED" && payload?.height) {
+      iframe.style.height = `${payload.height}px`;
+    }
+  });
+</script>
+```
+
+---
+
+## 7. Automated Tests
+
+```powershell
+# Backend tests (24 tests: PDF tools, all AI features, security/cleanup, 10-ERP concurrency)
+.\.venv\Scripts\python.exe -m pytest tests -v
+
+# Frontend tests & production build
+cd frontend
+npm.cmd run test
+npm.cmd run build
+```

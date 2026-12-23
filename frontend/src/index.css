@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #ecf0f5;
+    color: #0d4073;
+  }
+
+  .dark body {
+    background-color: #061526;
+    color: #e2e8f0;
+  }
+}
+
+.vts-card {
+  background-color: #ffffff;
+  border: 1px solid #d9dce1;
+  border-top: 3px solid #0463c2;
+  border-radius: 0.75rem;
+}
+
+.dark .vts-card {
+  background-color: #0b223d;
+  border-color: #1e3a5f;
+  border-top-color: #0463c2;
+}
+
+.vts-divider {
+  height: 2px;
+  background: linear-gradient(90deg, #ff9800 0%, #ff9800 120px, #d9dce1 120px, #d9dce1 100%);
+}
+
+.dark .vts-divider {
+  background: linear-gradient(90deg, #ff9800 0%, #ff9800 120px, #1e3a5f 120px, #1e3a5f 100%);
+}

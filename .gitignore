@@ -1,0 +1,51 @@
+# Python environments & bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Testing & type-checking caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend / Node / Vite
+frontend/node_modules/
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Environment & secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Runtime storage, temp jobs & encrypted monitoring logs
+data/
+logs/
+*.log
+*.out.log
+*.err.log
+*.enc
+.vault_salt
+
+# IDEs & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

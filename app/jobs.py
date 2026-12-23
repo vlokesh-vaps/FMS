@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from .config import Settings
+from .monitoring import get_monitor
+from .pdf_ops import PdfOperationError, PdfResult
+from .storage import Storage
+
+
+@dataclass
+class Job:
+    id: str
+    tool: str
+    status: str = "queued"
+    progress: int = 0
+    error: str | None = None
+    result_keys: list[str] = field(default_factory=list)
+    result_names: list[str] = field(default_factory=list)
+    result_types: list[str] = field(default_factory=list)
+    result_sizes: list[int] = field(default_factory=list)
+    original_bytes: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    expires_at: str = ""
+
+
+class JobStore:
+    def __init__(self, storage: Storage, settings: Settings):
+        self.storage = storage
+        self.settings = settings
+        self.jobs: dict[str, Job] = {}
+        self._lock = asyncio.Lock()
+
+    async def create(self, tool: str, original_bytes: int = 0) -> Job:
+        job = Job(
+            id=secrets.token_urlsafe(12),
+            tool=tool,
+            original_bytes=original_bytes,
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=self.settings.job_retention_hours)).isoformat(),
+        )
+        async with self._lock:
+            self.jobs[job.id] = job
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        return self.jobs.get(job_id)
+
+    async def run(self, job: Job, operation, payload: Any) -> None:
+        import time
+
+        job.status = "processing"
+        job.progress = 10
+        started = time.perf_counter()
+        monitor = get_monitor(self.settings)
+        try:
+            result = await asyncio.to_thread(operation, payload)
+            results = result if isinstance(result, list) else [result]
+            job.progress = 85
+            for index, item in enumerate(results):
+                key = f"jobs/{job.id}/result-{index}"
+                self.storage.put(key, _bytes(item.content))
+                job.result_keys.append(key)
+                job.result_names.append(item.filename)
+                job.result_types.append(item.media_type)
+                job.result_sizes.append(len(item.content))
+                if getattr(item, "metadata", None):
+                    job.metadata.update(item.metadata)
+            job.progress = 100
+            job.status = "completed"
+            monitor.record(
+                "pdf_tool",
+                job.tool,
+                "completed",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                input_bytes=job.original_bytes,
+                output_bytes=sum(job.result_sizes),
+                correlation_id=job.id,
+                metadata=job.metadata or None,
+            )
+        except (PdfOperationError, ValueError) as exc:
+            job.status = "failed"
+            job.error = str(exc)
+            monitor.record(
+                "pdf_tool",
+                job.tool,
+                "failed",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                input_bytes=job.original_bytes,
+                correlation_id=job.id,
+                detail=str(exc),
+            )
+        except Exception as exc:
+            job.status = "failed"
+            job.error = "The document could not be processed"
+            monitor.record(
+                "pdf_tool",
+                job.tool,
+                "error",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                input_bytes=job.original_bytes,
+                correlation_id=job.id,
+                detail=str(exc),
+            )
+
+    def response(self, job: Job) -> dict[str, Any]:
+        return asdict(job) | {
+            "result_count": len(job.result_keys),
+            "result_bytes": sum(job.result_sizes),
+            "download_url": f"/api/v1/jobs/{job.id}/result" if job.status == "completed" else None,
+            "item_urls": [f"/api/v1/jobs/{job.id}/result/{i}" for i in range(len(job.result_keys))] if job.status == "completed" else [],
+        }
+
+    def cleanup_expired(self) -> int:
+        now = datetime.now(timezone.utc)
+        removed = 0
+        for job_id, job in list(self.jobs.items()):
+            if job.expires_at and datetime.fromisoformat(job.expires_at) <= now:
+                for key in job.result_keys:
+                    self.storage.delete(key)
+                del self.jobs[job_id]
+                removed += 1
+        return removed
+
+
+def _bytes(value: bytes) -> Any:
+    import io
+
+    return io.BytesIO(value)

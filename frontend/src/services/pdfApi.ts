@@ -1,0 +1,240 @@
+import { humanizeApiError, uploadFormWithProgress } from "./apiClient";
+
+export interface PdfInspectResult {
+  page_count?: number;
+  encrypted?: boolean;
+  is_scanned_likely?: boolean;
+  selectable_chars?: number;
+  page_sizes?: Array<{ width: number; height: number }>;
+  thumbnails?: string[];
+  file_type?: string;
+  sheets?: Array<{ title: string; preview: string[][] }>;
+  slide_count?: number;
+  paragraph_count?: number;
+  table_count?: number;
+}
+
+export interface PdfPageRender {
+  page: number;
+  page_count: number;
+  width: number;
+  height: number;
+  image: string;
+}
+
+export interface PdfJobStatus {
+  id: string;
+  tool: string;
+  status: "queued" | "processing" | "completed" | "failed";
+  progress: number;
+  error?: string | null;
+  original_bytes: number;
+  result_bytes: number;
+  result_count: number;
+  result_names: string[];
+  result_types: string[];
+  result_sizes: number[];
+  download_url: string | null;
+  item_urls: string[];
+  metadata?: Record<string, any>;
+}
+
+export interface EditPreviewResult {
+  page: number;
+  page_count: number;
+  width: number;
+  height: number;
+  edited_image: string;
+  original_image: string | null;
+  source_page: number;
+}
+
+export interface DocxPreviewResult {
+  paragraph_count: number;
+  table_count: number;
+  image_count: number;
+  html: string;
+}
+
+export interface XlsxPreviewResult {
+  sheet_count: number;
+  sheets: Array<{ title: string; rows: string[][] }>;
+}
+
+export interface PptxPreviewResult {
+  slide_count: number;
+  slides: Array<{ slide: number; texts: string[]; table_count: number; image: string | null }>;
+}
+
+export interface MonitorEvent {
+  id: string;
+  timestamp: string;
+  category: string;
+  action: string;
+  status: string;
+  duration_ms?: number;
+  input_bytes?: number;
+  output_bytes?: number;
+  http_status?: number;
+  client_ip?: string;
+  correlation_id?: string;
+  detail?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface MonitorSummary {
+  total_events: number;
+  failed_events: number;
+  denied_events: number;
+  success_rate: number;
+  avg_duration_ms: number;
+  by_category: Record<string, number>;
+  by_status: Record<string, number>;
+  top_actions: Array<{ action: string; count: number }>;
+  logs_dir: string;
+  total_log_bytes: number;
+  log_files: Array<{ name: string; size_bytes: number }>;
+  vault_encrypted: boolean;
+}
+
+export async function inspectFile(file: File, dpi = 96): Promise<PdfInspectResult> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("dpi", String(dpi));
+  const res = await fetch("/api/v1/tools/inspect", { method: "POST", body: form });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function renderPdfPage(file: File, page: number, dpi = 150): Promise<PdfPageRender> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("page", String(page));
+  form.append("dpi", String(dpi));
+  const res = await fetch("/api/v1/tools/render-page", { method: "POST", body: form });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function runPdfJob(
+  toolId: string,
+  form: FormData,
+  callbacks: {
+    onUploadProgress?: (pct: number) => void;
+    onBackendProgress?: (pct: number) => void;
+    isCancelled?: () => boolean;
+  } = {}
+): Promise<PdfJobStatus> {
+  const job = await uploadFormWithProgress<{ id: string }>(
+    `/api/v1/tools/${toolId}/jobs`,
+    form,
+    { authenticated: false, onUploadProgress: callbacks.onUploadProgress }
+  );
+
+  let delay = 350;
+  for (let i = 0; i < 160; i++) {
+    if (callbacks.isCancelled?.()) {
+      throw new Error("CANCELLED");
+    }
+    const pollRes = await fetch(`/api/v1/jobs/${job.id}`);
+    const status: PdfJobStatus = await pollRes.json();
+    if (!pollRes.ok) {
+      throw new Error(humanizeApiError((status as any).detail, pollRes.status));
+    }
+    callbacks.onBackendProgress?.(status.progress ?? 0);
+    if (status.status === "completed") return status;
+    if (status.status === "failed") {
+      throw new Error(status.error || "Document processing failed.");
+    }
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(delay + 120, 1200);
+  }
+  throw new Error("Processing timed out. Please retry with a smaller document.");
+}
+
+export async function fetchResultAsFile(url: string, filename: string, mimeType = "application/pdf"): Promise<File> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Could not load generated output file");
+  const blob = await res.blob();
+  return new File([blob], filename, { type: mimeType });
+}
+
+export async function previewEditPage(
+  file: File,
+  actions: any[],
+  page: number,
+  options: { dpi?: number; pageOrder?: number[]; rotations?: Record<string, number> } = {}
+): Promise<EditPreviewResult> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("page", String(page));
+  form.append("dpi", String(options.dpi ?? 150));
+  form.append("actions", JSON.stringify(actions));
+  if (options.pageOrder) form.append("page_order", options.pageOrder.join(","));
+  if (options.rotations) form.append("rotations", JSON.stringify(options.rotations));
+  const res = await fetch("/api/v1/tools/edit/preview", { method: "POST", body: form });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function previewJobDocx(jobId: string): Promise<DocxPreviewResult> {
+  const res = await fetch(`/api/v1/jobs/${jobId}/preview`);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function previewJobStructured<T = any>(jobId: string): Promise<T> {
+  const res = await fetch(`/api/v1/jobs/${jobId}/preview`);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body as T;
+}
+
+export async function unlockMonitor(password: string): Promise<{ token: string; expires_at: number }> {
+  const res = await fetch("/api/v1/monitor/unlock", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function fetchMonitorSummary(token: string): Promise<MonitorSummary> {
+  const res = await fetch("/api/v1/monitor/summary", {
+    headers: { "X-Monitor-Token": token },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function fetchMonitorLogs(
+  token: string,
+  params: { category?: string; status?: string; search?: string; limit?: number } = {}
+): Promise<MonitorEvent[]> {
+  const qs = new URLSearchParams();
+  if (params.category && params.category !== "all") qs.set("category", params.category);
+  if (params.status && params.status !== "all") qs.set("status", params.status);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  qs.set("limit", String(params.limit ?? 200));
+  const res = await fetch(`/api/v1/monitor/logs?${qs.toString()}`, {
+    headers: { "X-Monitor-Token": token },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body.events || [];
+}
+
+export async function downloadMonitorExport(token: string, vaultOnly = false): Promise<Blob> {
+  const res = await fetch(`/api/v1/monitor/export?vault_only=${vaultOnly}`, {
+    headers: { "X-Monitor-Token": token },
+  });
+  if (!res.ok) throw new Error("Failed to export monitor logs");
+  return res.blob();
+}

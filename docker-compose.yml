@@ -1,0 +1,42 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - ai_doc_net
+
+  paperforge:
+    build: .
+    ports:
+      - "127.0.0.1:8010:8000"
+    environment:
+      PAPERFORGE_ENVIRONMENT: production
+      PAPERFORGE_DATA_DIR: /var/lib/paperforge
+      AI_DOC_APP_ENV: production
+      AI_DOC_REDIS_URL: redis://redis:6379/0
+      AI_DOC_TEMP_DIR: /tmp/ai_doc_jobs
+    env_file:
+      - .env
+    tmpfs:
+      - /tmp/ai_doc_jobs:rw,noexec,nosuid,size=1g
+    volumes:
+      - paperforge-data:/var/lib/paperforge
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai_doc_net
+
+volumes:
+  paperforge-data:
+
+networks:
+  ai_doc_net:
+    driver: bridge
