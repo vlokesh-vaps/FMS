@@ -18,23 +18,15 @@ export function clearAccessToken(): void {
   inMemoryCorrelationId = "";
 }
 
-export async function ensureToken(): Promise<string> {
-  if (inMemoryToken) return inMemoryToken;
-  // In standalone local development mode, request a short-lived dev token
-  const res = await fetch("/api/v1/ai/dev-token", { method: "POST" });
-  if (!res.ok) {
-    throw new Error("Missing FMS access token. Please open this workspace through VAPS FMS.");
-  }
-  const data = await res.json();
-  inMemoryToken = data.access_token;
-  return data.access_token;
+export async function ensureToken(): Promise<string | null> {
+  return inMemoryToken;
 }
 
 async function authHeaders(): Promise<Record<string, string>> {
-  const token = await ensureToken();
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-  };
+  const headers: Record<string, string> = {};
+  if (inMemoryToken) {
+    headers["Authorization"] = `Bearer ${inMemoryToken}`;
+  }
   if (inMemoryCorrelationId) {
     headers["X-Correlation-ID"] = inMemoryCorrelationId;
   }

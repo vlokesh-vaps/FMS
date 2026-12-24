@@ -68,7 +68,10 @@ export const TtsWorkspace: React.FC<Props> = ({ onEmit, onBack }) => {
       setJob(res);
       if (res.download_url) {
         const token = await ensureToken();
-        const audioRes = await fetch(res.download_url, { headers: { Authorization: `Bearer ${token}` } });
+        const audioRes = await fetch(
+          res.download_url,
+          token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+        );
         if (audioRes.ok) {
           setAudioUrl(URL.createObjectURL(await audioRes.blob()));
         }

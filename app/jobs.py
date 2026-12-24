@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import Settings
 from .monitoring import get_monitor
+from .orchestrator import get_orchestrator
 from .pdf_ops import PdfOperationError, PdfResult
 from .storage import Storage
 
@@ -86,7 +87,13 @@ class JobStore:
         if path.exists():
             path.unlink(missing_ok=True)
 
-    async def run(self, job: Job, operation, payload: Any) -> None:
+    async def run(
+        self,
+        job: Job,
+        operation,
+        payload: Any,
+        options: dict[str, Any] | None = None,
+    ) -> None:
         import time
 
         job.status = "processing"
@@ -94,8 +101,9 @@ class JobStore:
         self._save(job)
         started = time.perf_counter()
         monitor = get_monitor(self.settings)
+        orchestrator = get_orchestrator(self.settings)
         try:
-            result = await asyncio.to_thread(operation, payload)
+            result = await orchestrator.execute(job.tool, operation, payload, options=options)
             results = result if isinstance(result, list) else [result]
             job.progress = 85
             for index, item in enumerate(results):

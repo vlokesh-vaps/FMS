@@ -27,7 +27,8 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
     && pip install --no-cache-dir -r requirements.txt \
     && soffice --version \
     && tesseract --version \
-    && python -c "import ocrmypdf, pytesseract; print('OCR (Tesseract) & LibreOffice ready')"
+    && gs --version \
+    && python -c "import ocrmypdf, pytesseract, pdfplumber, img2pdf; print('OCR, Ghostscript, pdfplumber & LibreOffice ready')"
 
 COPY app/ ./app/
 COPY --from=frontend-builder /app/static/ai ./app/static/ai

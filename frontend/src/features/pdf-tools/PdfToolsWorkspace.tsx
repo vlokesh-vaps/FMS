@@ -10,6 +10,7 @@ import {
   Hash,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Lock,
   Minimize2,
   PenTool,
@@ -21,6 +22,7 @@ import {
   Type,
   Unlock,
 } from "lucide-react";
+import { BatchQueuePanel } from "../../components/workflow/BatchQueuePanel";
 import { DocumentPreview } from "../../components/workflow/DocumentPreview";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileList } from "../../components/workflow/FileList";
@@ -29,11 +31,20 @@ import { ProcessingTimeline, type ProcessingStage } from "../../components/workf
 import { ResultPanel, type ChainOption } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
 import {
+  cancelBatch,
+  createBatch,
   fetchResultAsFile,
+  getBatch,
   inspectFile,
+  previewBatchItemDocx,
+  previewBatchItemStructured,
   previewJobDocx,
   previewJobStructured,
+  retryBatch,
   runPdfJob,
+  uploadFileChunked,
+  type BatchItemStatus,
+  type BatchStatus,
   type DocxPreviewResult,
   type PdfInspectResult,
   type PdfJobStatus,
@@ -89,6 +100,24 @@ const PDF_TOOLS: PdfToolDef[] = [
 
 const CATEGORIES: Array<"All" | PdfCategory> = ["All", "Organize", "Optimize", "Convert", "Edit", "Security"];
 
+const BATCH_CAPABLE_TOOLS = new Set([
+  "pdf-to-word",
+  "pdf-to-excel",
+  "pdf-to-powerpoint",
+  "pdf-to-jpg",
+  "word-to-pdf",
+  "excel-to-pdf",
+  "powerpoint-to-pdf",
+  "html-to-pdf",
+  "pdf-to-pdfa",
+  "compress",
+  "rotate",
+]);
+
+const BATCH_SESSION_KEY = "fms_active_batch_id";
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 5 * 1024 * 1024;
+const TERMINAL_BATCH_STATES = new Set(["completed", "partial", "failed", "cancelled"]);
+
 function buildStages(uploadPct: number | null, backendPct: number | null): ProcessingStage[] {
   const uploaded = uploadPct === 100;
   const pct = backendPct ?? 0;
@@ -123,12 +152,24 @@ export const PdfToolsWorkspace: React.FC = () => {
   const [xlsxPreview, setXlsxPreview] = useState<XlsxPreviewResult | null>(null);
   const [pptxPreview, setPptxPreview] = useState<PptxPreviewResult | null>(null);
   const [imagePreviewOpen, setImagePreviewOpen] = useState(false);
+  const [settingsMode, setSettingsMode] = useState<"simple" | "advanced">("simple");
+  const [activeBatch, setActiveBatch] = useState<BatchStatus | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchImagePreviewUrls, setBatchImagePreviewUrls] = useState<string[]>([]);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewLoadingTaskId, setPreviewLoadingTaskId] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const batchPollRef = useRef<number | null>(null);
 
   // Tool-specific settings
   const [quality, setQuality] = useState("recommended");
   const [useOcr, setUseOcr] = useState(false);
-  const [conversionMode, setConversionMode] = useState<"advanced" | "layout" | "editable">("advanced");
+  const [autoOcr, setAutoOcr] = useState(true);
+  const [conversionMode, setConversionMode] = useState<"advanced" | "visual_replica" | "editable">("advanced");
   const [preserveDiagrams, setPreserveDiagrams] = useState(true);
+  const [preserveTables, setPreserveTables] = useState(true);
+  const [preserveImages, setPreserveImages] = useState(true);
+  const [preserveLayout, setPreserveLayout] = useState(true);
   const [fixFormatting, setFixFormatting] = useState(true);
   const [compactLayout, setCompactLayout] = useState(true);
   const [aiEnhance, setAiEnhance] = useState(true);
@@ -167,8 +208,95 @@ export const PdfToolsWorkspace: React.FC = () => {
     setRecentTools((prev) => [id, ...prev.filter((x) => x !== id)].slice(0, 4));
   };
 
+  const stopBatchPolling = () => {
+    if (batchPollRef.current !== null) {
+      window.clearTimeout(batchPollRef.current);
+      batchPollRef.current = null;
+    }
+  };
+
+  const syncBatchQueryParam = (batchId: string | null) => {
+    try {
+      const url = new URL(window.location.href);
+      if (batchId) {
+        url.searchParams.set("batch", batchId);
+        sessionStorage.setItem(BATCH_SESSION_KEY, batchId);
+      } else {
+        url.searchParams.delete("batch");
+        sessionStorage.removeItem(BATCH_SESSION_KEY);
+      }
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // Ignore history errors in restricted test environments
+    }
+  };
+
+  const pollBatchUntilTerminal = (batchId: string) => {
+    stopBatchPolling();
+    const tick = async () => {
+      if (cancelledRef.current) return;
+      try {
+        const latest = await getBatch(batchId);
+        setActiveBatch(latest);
+        if (!TERMINAL_BATCH_STATES.has(latest.status)) {
+          batchPollRef.current = window.setTimeout(tick, 900);
+        }
+      } catch {
+        // Keep last snapshot if transient network glitch; stop polling if expired/missing
+      }
+    };
+    batchPollRef.current = window.setTimeout(tick, 900);
+  };
+
+  useEffect(() => {
+    let savedId = "";
+    try {
+      savedId = new URLSearchParams(window.location.search).get("batch") || sessionStorage.getItem(BATCH_SESSION_KEY) || "";
+    } catch {
+      savedId = "";
+    }
+    if (!savedId) return;
+    let alive = true;
+    getBatch(savedId)
+      .then((b) => {
+        if (!alive) return;
+        const toolDef = PDF_TOOLS.find((t) => t.id === b.tool);
+        if (toolDef) {
+          setSelectedTool(toolDef);
+        }
+        setActiveBatch(b);
+        setPhase("result");
+        if (!TERMINAL_BATCH_STATES.has(b.status)) {
+          cancelledRef.current = false;
+          pollBatchUntilTerminal(b.batch_id);
+        }
+      })
+      .catch(() => {
+        syncBatchQueryParam(null);
+      });
+    return () => {
+      alive = false;
+      stopBatchPolling();
+    };
+  }, []);
+
+  const clearPreviews = () => {
+    setDocxPreview(null);
+    setXlsxPreview(null);
+    setPptxPreview(null);
+    setImagePreviewOpen(false);
+    setPreviewError("");
+    setBatchImagePreviewUrls([]);
+    if (previewResultUrl) {
+      URL.revokeObjectURL(previewResultUrl);
+      setPreviewResultUrl(null);
+    }
+  };
+
   const resetToolState = () => {
     cancelledRef.current = true;
+    stopBatchPolling();
+    syncBatchQueryParam(null);
     setFiles([]);
     setImgRotations([]);
     setInspectInfo(null);
@@ -177,14 +305,8 @@ export const PdfToolsWorkspace: React.FC = () => {
     setBackendPct(null);
     setErrorMsg("");
     setJob(null);
-    setDocxPreview(null);
-    setXlsxPreview(null);
-    setPptxPreview(null);
-    setImagePreviewOpen(false);
-    if (previewResultUrl) {
-      URL.revokeObjectURL(previewResultUrl);
-      setPreviewResultUrl(null);
-    }
+    setActiveBatch(null);
+    clearPreviews();
   };
 
   const handleSelectTool = (tool: PdfToolDef, prefillFile: File | null = null) => {
@@ -283,8 +405,12 @@ export const PdfToolsWorkspace: React.FC = () => {
       if (selectedTool.id === "compress") form.append("quality", quality);
       if (selectedTool.id === "pdf-to-word") {
         form.append("use_ocr", String(useOcr));
+        form.append("auto_ocr", String(autoOcr));
         form.append("conversion_mode", conversionMode);
-        form.append("preserve_diagrams", String(preserveDiagrams));
+        form.append("preserve_diagrams", String(preserveDiagrams && preserveImages));
+        form.append("preserve_tables", String(preserveTables));
+        form.append("preserve_images", String(preserveImages));
+        form.append("preserve_layout", String(preserveLayout));
         form.append("fix_formatting", String(fixFormatting));
         form.append("compact_layout", String(compactLayout));
         form.append("ai_enhance", String(aiEnhance));
@@ -342,6 +468,57 @@ export const PdfToolsWorkspace: React.FC = () => {
         if (selectedTool.id === "powerpoint-to-pdf" && slideRanges.trim()) {
           form.append("slide_ranges", slideRanges.trim());
         }
+      }
+
+      const useBatchMode =
+        BATCH_CAPABLE_TOOLS.has(selectedTool.id) &&
+        !isHtmlUrlOrCode &&
+        (files.length > 1 || files.some((f) => f.size > CHUNK_UPLOAD_THRESHOLD_BYTES));
+
+      if (useBatchMode) {
+        const directFiles: File[] = [];
+        const stagedItems: Array<{ staged_key: string; filename: string }> = [];
+        const chunkTargets = files.filter((f) => f.size > CHUNK_UPLOAD_THRESHOLD_BYTES);
+
+        if (chunkTargets.length > 0) {
+          let completedChunks = 0;
+          for (const f of files) {
+            if (f.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+              const staged = await uploadFileChunked(selectedTool.id, f, 2 * 1024 * 1024, (pct) => {
+                const overall = Math.round(((completedChunks + pct / 100) / Math.max(1, files.length)) * 100);
+                setUploadPct(overall);
+              });
+              stagedItems.push(staged);
+              completedChunks += 1;
+            } else {
+              directFiles.push(f);
+            }
+          }
+        } else {
+          directFiles.push(...files);
+        }
+
+        const batchForm = new FormData();
+        batchForm.append("tool", selectedTool.id);
+        directFiles.forEach((f) => batchForm.append("files", f));
+        if (stagedItems.length > 0) {
+          batchForm.append("staged_items", JSON.stringify(stagedItems));
+        }
+        // Mirror active tool settings into batch form
+        for (const [k, v] of form.entries()) {
+          if (k !== "files") {
+            batchForm.append(k, v);
+          }
+        }
+        setUploadPct(100);
+        const created = await createBatch(batchForm);
+        setActiveBatch(created);
+        syncBatchQueryParam(created.batch_id);
+        setPhase("result");
+        if (!TERMINAL_BATCH_STATES.has(created.status)) {
+          pollBatchUntilTerminal(created.batch_id);
+        }
+        return;
       }
 
       const done = await runPdfJob(selectedTool.id, form, {
@@ -623,7 +800,39 @@ export const PdfToolsWorkspace: React.FC = () => {
       }
       rightPanel={
         <div className="space-y-4">
-          <h3 className="text-sm font-bold">Tool Settings</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold">Tool Settings</h3>
+            <div className="inline-flex rounded-lg bg-[#ecf0f5] p-0.5 text-[11px] font-semibold dark:bg-slate-800" role="group" aria-label="Settings complexity mode">
+              <button
+                type="button"
+                onClick={() => setSettingsMode("simple")}
+                className={`rounded-md px-2 py-1 transition ${
+                  settingsMode === "simple"
+                    ? "bg-[#0463c2] text-white shadow-sm"
+                    : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
+                }`}
+              >
+                Simple
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsMode("advanced")}
+                className={`rounded-md px-2 py-1 transition ${
+                  settingsMode === "advanced"
+                    ? "bg-[#0463c2] text-white shadow-sm"
+                    : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
+                }`}
+              >
+                Advanced
+              </button>
+            </div>
+          </div>
+
+          {BATCH_CAPABLE_TOOLS.has(selectedTool.id) && files.length > 1 && (
+            <div className="rounded-xl border border-[#d6e5f5] bg-[#f4f8fd] px-3 py-2 text-[11px] font-medium text-[#0d4073] dark:border-[#0d4073] dark:bg-[#0d4073]/30 dark:text-sky-200">
+              Batch Mode Active: <strong>{files.length}</strong> files will process independently with ZIP &amp; status report output.
+            </div>
+          )}
 
           {selectedTool.id === "merge" && (
             <p className="text-xs text-slate-500">
@@ -648,42 +857,113 @@ export const PdfToolsWorkspace: React.FC = () => {
 
           {selectedTool.id === "pdf-to-word" && (
             <div className="space-y-3 text-xs">
-              <label className="block font-medium">
-                Conversion Mode
-                <select
-                  value={conversionMode}
-                  onChange={(e) => setConversionMode(e.target.value as "advanced" | "layout" | "editable")}
-                  disabled={useOcr}
-                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 disabled:opacity-50"
-                >
-                  <option value="advanced">Smart Hybrid (Recommended — Diagrams + Editable Text)</option>
-                  <option value="layout">Layout Preserve (Strict Positioning)</option>
-                  <option value="editable">Editable Text &amp; Tables Only</option>
-                </select>
-              </label>
+              <p className="font-semibold text-[#0d4073] dark:text-slate-200">
+                Choose Output Format
+              </p>
 
-              <label className="flex items-center gap-2 font-medium">
-                <input type="checkbox" checked={preserveDiagrams} disabled={useOcr || conversionMode !== "advanced"} onChange={(e) => setPreserveDiagrams(e.target.checked)} />
-                Preserve diagrams, charts &amp; labels at high DPI
-              </label>
-              <label className="flex items-center gap-2 font-medium">
-                <input type="checkbox" checked={fixFormatting} disabled={useOcr} onChange={(e) => setFixFormatting(e.target.checked)} />
-                Fix symbol bullets (&quot;z&quot;), subscripts &amp; superscripts
-              </label>
-              <label className="flex items-center gap-2 font-medium">
-                <input type="checkbox" checked={compactLayout} disabled={useOcr} onChange={(e) => setCompactLayout(e.target.checked)} />
-                Repair clipped tables &amp; remove blank pages
-              </label>
-              <label className="flex items-center gap-2 font-semibold text-[#0463c2] dark:text-sky-300">
-                <input type="checkbox" checked={aiEnhance} onChange={(e) => setAiEnhance(e.target.checked)} />
-                AI + ML Smart Clean &amp; Format
-              </label>
-              <label className="flex items-center gap-2 font-medium border-t border-slate-100 pt-2 dark:border-slate-800">
-                <input type="checkbox" checked={useOcr} onChange={(e) => setUseOcr(e.target.checked)} />
-                Enable OCR for scanned PDFs (OpenCV deskew + CV tables)
-              </label>
+              <div className="space-y-2" role="radiogroup" aria-label="PDF to Word output format">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!useOcr && conversionMode === "advanced"}
+                  disabled={useOcr}
+                  onClick={() => setConversionMode("advanced")}
+                  className={`w-full rounded-xl border p-3 text-left transition disabled:opacity-50 ${
+                    !useOcr && conversionMode === "advanced"
+                      ? "border-[#0463c2] bg-[#f0f6fd] ring-1 ring-[#0463c2]/30 dark:border-sky-400 dark:bg-[#0d4073]/40"
+                      : "border-slate-200 bg-white hover:border-[#0463c2]/60 dark:border-slate-700 dark:bg-slate-900"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0d4073] dark:text-white">
+                      1. Editable Word
+                    </span>
+                    <span className="rounded-full bg-[#0463c2] px-2 py-0.5 text-[10px] font-bold text-white">
+                      Recommended
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                    Edit text, tables &amp; bullet lists freely. Keeps original colors, shaded boxes, headings, diagrams, page numbers &amp; exact page count.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!useOcr && conversionMode === "visual_replica"}
+                  disabled={useOcr}
+                  onClick={() => setConversionMode("visual_replica")}
+                  className={`w-full rounded-xl border p-3 text-left transition disabled:opacity-50 ${
+                    !useOcr && conversionMode === "visual_replica"
+                      ? "border-[#0463c2] bg-[#f0f6fd] ring-1 ring-[#0463c2]/30 dark:border-sky-400 dark:bg-[#0d4073]/40"
+                      : "border-slate-200 bg-white hover:border-[#0463c2]/60 dark:border-slate-700 dark:bg-slate-900"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0d4073] dark:text-white">
+                      2. Exact Layout (Looks Like PDF)
+                    </span>
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                      Visual Copy
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                    Looks identical to the original PDF inside Word (banners, arrows, gradients &amp; diagrams). Best for viewing or printing — pages are image-based.
+                  </p>
+                </button>
+              </div>
+
+              {settingsMode === "advanced" && (
+                <>
+                  <div className="space-y-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={conversionMode === "editable"} disabled={useOcr || conversionMode === "visual_replica"} onChange={(e) => setConversionMode(e.target.checked ? "editable" : "advanced")} />
+                      Plain editable style (minimal colors)
+                    </label>
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={autoOcr} disabled={useOcr} onChange={(e) => setAutoOcr(e.target.checked)} />
+                      Auto-detect scanned pages (OCR)
+                    </label>
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={preserveTables} disabled={conversionMode === "visual_replica"} onChange={(e) => setPreserveTables(e.target.checked)} />
+                      Preserve data tables
+                    </label>
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={preserveImages} disabled={conversionMode === "visual_replica"} onChange={(e) => setPreserveImages(e.target.checked)} />
+                      Preserve images &amp; diagrams
+                    </label>
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={preserveLayout} disabled={conversionMode === "visual_replica"} onChange={(e) => setPreserveLayout(e.target.checked)} />
+                      Preserve colors, headers, footers &amp; page numbers
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 border-t border-slate-100 pt-2 dark:border-slate-800">
+                    <label className="flex items-center gap-2 font-medium">
+                      <input type="checkbox" checked={preserveDiagrams} disabled={useOcr || !preserveImages || conversionMode === "editable"} onChange={(e) => setPreserveDiagrams(e.target.checked)} />
+                      High-DPI composite diagram &amp; label baking
+                    </label>
+                  <label className="flex items-center gap-2 font-medium">
+                    <input type="checkbox" checked={fixFormatting} disabled={useOcr} onChange={(e) => setFixFormatting(e.target.checked)} />
+                    Fix symbol bullets, subscripts &amp; semantic styles
+                  </label>
+                  <label className="flex items-center gap-2 font-medium">
+                    <input type="checkbox" checked={compactLayout} disabled={useOcr} onChange={(e) => setCompactLayout(e.target.checked)} />
+                    Repair clipped tables &amp; remove blank pages
+                  </label>
+                  <label className="flex items-center gap-2 font-semibold text-[#0463c2] dark:text-sky-300">
+                    <input type="checkbox" checked={aiEnhance} onChange={(e) => setAiEnhance(e.target.checked)} />
+                    AI + ML Smart Clean &amp; Format
+                  </label>
+                  <label className="flex items-center gap-2 font-medium">
+                    <input type="checkbox" checked={useOcr} onChange={(e) => setUseOcr(e.target.checked)} />
+                    Force OCR on all pages
+                  </label>
+                </div>
+                </>
+              )}
               <p className="text-[11px] text-slate-500">
-                AI + ML Smart Clean uses OpenCV deskewing &amp; grid detection plus AI line-wrap/typo repair to produce clean, neat Word output without altering facts.
+                Option 1 is best for editing. Option 2 looks identical to your PDF inside Word.
               </p>
             </div>
           )}
@@ -957,12 +1237,165 @@ export const PdfToolsWorkspace: React.FC = () => {
               stages={buildStages(uploadPct, backendPct)}
               uploadProgress={uploadPct}
               backendProgress={backendPct}
-              currentOperation="Processing document…"
+              currentOperation={
+                backendPct === null && uploadPct === 100
+                  ? "Queued / AI thinking — working on your document, please wait…"
+                  : "Working on your document…"
+              }
               onCancel={() => {
                 cancelledRef.current = true;
                 setPhase("configure");
               }}
             />
+          )}
+          {phase === "result" && activeBatch && (
+            <BatchQueuePanel
+              batch={activeBatch}
+              busy={batchBusy}
+              previewLoadingTaskId={previewLoadingTaskId}
+              onRetry={async (taskId) => {
+                setBatchBusy(true);
+                try {
+                  cancelledRef.current = false;
+                  const updated = await retryBatch(activeBatch.batch_id, taskId);
+                  setActiveBatch(updated);
+                  if (!TERMINAL_BATCH_STATES.has(updated.status)) {
+                    pollBatchUntilTerminal(updated.batch_id);
+                  }
+                } finally {
+                  setBatchBusy(false);
+                }
+              }}
+              onCancel={async (taskId) => {
+                setBatchBusy(true);
+                try {
+                  const updated = await cancelBatch(activeBatch.batch_id, taskId);
+                  setActiveBatch(updated);
+                } finally {
+                  setBatchBusy(false);
+                }
+              }}
+              onPreviewItem={async (item: BatchItemStatus) => {
+                clearPreviews();
+                setPreviewError("");
+                setPreviewLoading(true);
+                setPreviewLoadingTaskId(item.task_id);
+                try {
+                  const outName = (item.result_names?.[0] || "").toLowerCase();
+                  const outMime = (item.result_types?.[0] || "").toLowerCase();
+                  if (outName.endsWith(".pdf") && item.download_url) {
+                    const res = await fetch(item.download_url);
+                    const blob = await res.blob();
+                    setPreviewResultUrl(URL.createObjectURL(blob));
+                  } else if (outName.endsWith(".docx") && item.preview_url) {
+                    setDocxPreview(await previewBatchItemDocx(item.preview_url));
+                  } else if (outName.endsWith(".xlsx") && item.preview_url) {
+                    setXlsxPreview(await previewBatchItemStructured<XlsxPreviewResult>(item.preview_url));
+                  } else if (outName.endsWith(".pptx") && item.preview_url) {
+                    setPptxPreview(await previewBatchItemStructured<PptxPreviewResult>(item.preview_url));
+                  } else if (outMime.startsWith("image/")) {
+                    setBatchImagePreviewUrls(item.item_urls?.length ? item.item_urls : item.download_url ? [item.download_url] : []);
+                    setImagePreviewOpen(true);
+                  }
+                } catch (err: any) {
+                  setPreviewError(err?.message || "Could not load preview.");
+                } finally {
+                  setPreviewLoading(false);
+                  setPreviewLoadingTaskId(null);
+                }
+              }}
+              onNewBatch={resetToolState}
+            >
+              {previewLoading && (
+                <div className="space-y-3 rounded-xl border border-[#d6e5f5] bg-[#f4f8fd] p-5 dark:border-[#0d4073] dark:bg-slate-900/80" role="status" aria-live="polite">
+                  <div className="flex items-center gap-2.5 text-xs font-semibold text-[#0463c2] dark:text-sky-300">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Rendering preview… preparing pages, tables &amp; embedded diagrams
+                  </div>
+                  <div className="space-y-2 animate-pulse">
+                    <div className="h-3.5 w-2/5 rounded bg-[#d6e5f5] dark:bg-slate-700" />
+                    <div className="h-3 w-full rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-3 w-11/12 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-24 w-full rounded-lg bg-slate-200/80 dark:bg-slate-800/80" />
+                  </div>
+                </div>
+              )}
+              {previewError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                  {previewError}
+                </div>
+              )}
+              {previewResultUrl && (
+                <iframe src={previewResultUrl} title="Batch PDF Preview" className="h-96 w-full rounded-xl border border-slate-200" />
+              )}
+              {xlsxPreview && (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    Excel Workbook Preview ({xlsxPreview.sheet_count} sheet{xlsxPreview.sheet_count === 1 ? "" : "s"})
+                  </div>
+                  {xlsxPreview.sheets.map((sh) => (
+                    <div key={sh.title} className="space-y-1.5">
+                      <span className="text-[11px] font-bold uppercase text-slate-500">{sh.title}</span>
+                      <div className="max-h-60 overflow-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                        <table className="w-full border-collapse text-left text-[11px]">
+                          <tbody>
+                            {sh.rows.map((row, ri) => (
+                              <tr key={ri} className={ri === 0 ? "bg-slate-100 font-semibold dark:bg-slate-800" : "border-t border-slate-100 dark:border-slate-800"}>
+                                {row.map((cell, ci) => (
+                                  <td key={ci} className="border-r border-slate-100 px-2 py-1 dark:border-slate-800">{cell}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {pptxPreview && (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    PowerPoint Slide Preview ({pptxPreview.slide_count} slides)
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {pptxPreview.slides.map((sl) => (
+                      <div key={sl.slide} className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+                        <div className="flex items-center justify-between font-semibold text-slate-500">
+                          <span>Slide {sl.slide}</span>
+                          {sl.table_count > 0 && <span>{sl.table_count} table(s)</span>}
+                        </div>
+                        {sl.image && <img src={sl.image} alt={`Slide ${sl.slide}`} className="max-h-40 w-full rounded border object-contain" />}
+                        {sl.texts.slice(0, 4).map((t, idx) => (
+                          <p key={idx} className="line-clamp-2 text-[11px] text-slate-700 dark:text-slate-300">{t}</p>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {imagePreviewOpen && batchImagePreviewUrls.length > 0 && (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  {batchImagePreviewUrls.slice(0, 12).map((u, idx) => (
+                    <img key={idx} src={u} alt={`Output image ${idx + 1}`} className="w-full rounded-xl border border-slate-200 bg-white object-contain" />
+                  ))}
+                </div>
+              )}
+              {docxPreview && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">Converted Word (DOCX) Preview</span>
+                    <span>
+                      {docxPreview.paragraph_count} paragraphs · {docxPreview.table_count} tables · {docxPreview.image_count} embedded figures
+                    </span>
+                  </div>
+                  <div
+                    className="prose prose-sm max-h-[560px] max-w-none overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-inner [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-bold [&_h3]:text-sm [&_h3]:font-bold [&_p]:my-1.5 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_td]:align-top"
+                    dangerouslySetInnerHTML={{ __html: docxPreview.html }}
+                  />
+                </div>
+              )}
+            </BatchQueuePanel>
           )}
           {phase === "result" && job?.download_url && (
             <ResultPanel
@@ -978,48 +1411,93 @@ export const PdfToolsWorkspace: React.FC = () => {
                 const f = await fetchResultAsFile(job.download_url, job.result_names?.[0] || "output.pdf");
                 handleChainToTool(nextToolId, f);
               }}
+              previewLoading={previewLoading}
               onPreview={
                 (job.result_names?.[0] || "").endsWith(".pdf")
                   ? async () => {
-                      const res = await fetch(job.download_url!);
-                      const blob = await res.blob();
-                      setPreviewResultUrl(URL.createObjectURL(blob));
+                      clearPreviews();
+                      setPreviewError("");
+                      setPreviewLoading(true);
+                      try {
+                        const res = await fetch(job.download_url!);
+                        const blob = await res.blob();
+                        setPreviewResultUrl(URL.createObjectURL(blob));
+                      } catch (err: any) {
+                        setPreviewError(err?.message || "Could not load PDF preview.");
+                      } finally {
+                        setPreviewLoading(false);
+                      }
                     }
                   : (job.result_names?.[0] || "").endsWith(".docx")
                   ? async () => {
-                      const prev = await previewJobDocx(job.id);
-                      setDocxPreview(prev);
+                      clearPreviews();
+                      setPreviewError("");
+                      setPreviewLoading(true);
+                      try {
+                        const prev = await previewJobDocx(job.id);
+                        setDocxPreview(prev);
+                      } catch (err: any) {
+                        setPreviewError(err?.message || "Could not load DOCX preview.");
+                      } finally {
+                        setPreviewLoading(false);
+                      }
                     }
                   : (job.result_names?.[0] || "").endsWith(".xlsx")
                   ? async () => {
-                      const prev = await previewJobStructured<XlsxPreviewResult>(job.id);
-                      setXlsxPreview(prev);
+                      clearPreviews();
+                      setPreviewError("");
+                      setPreviewLoading(true);
+                      try {
+                        const prev = await previewJobStructured<XlsxPreviewResult>(job.id);
+                        setXlsxPreview(prev);
+                      } catch (err: any) {
+                        setPreviewError(err?.message || "Could not load Excel preview.");
+                      } finally {
+                        setPreviewLoading(false);
+                      }
                     }
                   : (job.result_names?.[0] || "").endsWith(".pptx")
                   ? async () => {
-                      const prev = await previewJobStructured<PptxPreviewResult>(job.id);
-                      setPptxPreview(prev);
+                      clearPreviews();
+                      setPreviewError("");
+                      setPreviewLoading(true);
+                      try {
+                        const prev = await previewJobStructured<PptxPreviewResult>(job.id);
+                        setPptxPreview(prev);
+                      } catch (err: any) {
+                        setPreviewError(err?.message || "Could not load PowerPoint preview.");
+                      } finally {
+                        setPreviewLoading(false);
+                      }
                     }
                   : (job.result_types?.[0] || "").startsWith("image/")
                   ? () => setImagePreviewOpen((v) => !v)
                   : undefined
               }
-              warnings={job.metadata?.warnings}
               onProcessAnother={resetToolState}
               onBackToTools={() => {
                 resetToolState();
                 setSelectedTool(null);
               }}
             >
-              {job.metadata && Object.keys(job.metadata).length > 0 && (
-                <div className="flex flex-wrap gap-2 text-xs">
-                  {Object.entries(job.metadata)
-                    .filter(([k, v]) => k !== "warnings" && (typeof v === "number" || typeof v === "string"))
-                    .map(([k, v]) => (
-                      <span key={k} className="rounded-lg bg-slate-100 px-2.5 py-1 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                        {k.replace(/_/g, " ")}: <strong>{String(v)}</strong>
-                      </span>
-                    ))}
+              {previewLoading && (
+                <div className="space-y-3 rounded-xl border border-[#d6e5f5] bg-[#f4f8fd] p-5 dark:border-[#0d4073] dark:bg-slate-900/80" role="status" aria-live="polite">
+                  <div className="flex items-center gap-2.5 text-xs font-semibold text-[#0463c2] dark:text-sky-300">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Rendering preview… preparing pages, tables &amp; embedded diagrams
+                  </div>
+                  <div className="space-y-2 animate-pulse">
+                    <div className="h-3.5 w-2/5 rounded bg-[#d6e5f5] dark:bg-slate-700" />
+                    <div className="h-3 w-full rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-3 w-11/12 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-3 w-4/5 rounded bg-slate-200 dark:bg-slate-800" />
+                    <div className="h-32 w-full rounded-lg bg-slate-200/80 dark:bg-slate-800/80" />
+                  </div>
+                </div>
+              )}
+              {previewError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                  {previewError}
                 </div>
               )}
               {previewResultUrl && (
@@ -1081,13 +1559,13 @@ export const PdfToolsWorkspace: React.FC = () => {
               {docxPreview && (
                 <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">Converted DOCX Preview</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">Converted Word (DOCX) Preview</span>
                     <span>
                       {docxPreview.paragraph_count} paragraphs · {docxPreview.table_count} tables · {docxPreview.image_count} embedded figures
                     </span>
                   </div>
                   <div
-                    className="prose prose-sm max-h-[520px] max-w-none overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-inner [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-bold [&_h3]:text-sm [&_h3]:font-bold [&_p]:my-1.5 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_td]:align-top"
+                    className="prose prose-sm max-h-[560px] max-w-none overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-inner [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-bold [&_h3]:text-sm [&_h3]:font-bold [&_p]:my-1.5 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_td]:align-top"
                     dangerouslySetInnerHTML={{ __html: docxPreview.html }}
                   />
                 </div>

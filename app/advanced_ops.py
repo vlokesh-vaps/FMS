@@ -214,6 +214,15 @@ def images_to_pdf(
                 stats["searchable_pages"] += 1
 
     rots = rotations or [0] * len(files)
+    if not separate_pdfs and not ai_enhance and not ocr_searchable and page_size == "original" and float(margin) == 0 and all((r % 360) == 0 for r in rots):
+        try:
+            import img2pdf
+
+            raw_pdf = img2pdf.convert([d for _, d in files])
+            return PdfResult(raw_pdf, "images.pdf", metadata={"engine": "img2pdf", "pages": len(files)})
+        except Exception:
+            pass
+
     if separate_pdfs:
         results: list[PdfResult] = []
         for idx, ((name, data), rot) in enumerate(zip(files, rots), 1):
@@ -246,6 +255,11 @@ def pdf_to_docx(
     fix_formatting: bool = True,
     compact_layout: bool = True,
     ai_enhance: bool = True,
+    preserve_tables: bool = True,
+    preserve_images: bool = True,
+    preserve_layout: bool = True,
+    auto_ocr: bool = True,
+    roundtrip_qa: bool = True,
 ) -> PdfResult:
     from .pdf_to_docx_advanced import convert_pdf_to_docx_advanced
 
@@ -257,6 +271,11 @@ def pdf_to_docx(
         fix_formatting=fix_formatting,
         compact_layout=compact_layout,
         ai_enhance=ai_enhance,
+        preserve_tables=preserve_tables,
+        preserve_images=preserve_images,
+        preserve_layout=preserve_layout,
+        auto_ocr=auto_ocr,
+        roundtrip_qa=roundtrip_qa,
     )
     return PdfResult(
         result.content,
@@ -356,11 +375,13 @@ def _find_libreoffice() -> str | None:
 
 
 def get_runtime_capabilities() -> dict[str, Any]:
-    """Report live availability of LibreOffice, OCRmyPDF, Tesseract, and pytesseract."""
+    """Report live availability of LibreOffice, OCRmyPDF, Tesseract, pytesseract, Ghostscript, veraPDF, pdfplumber, Playwright."""
     from .ai.services.ocr_service import _find_tesseract
 
     lo = _find_libreoffice()
     tesseract = _find_tesseract()
+    gs = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
+    verapdf = shutil.which("verapdf")
     try:
         import ocrmypdf  # noqa: F401
 
@@ -373,6 +394,18 @@ def get_runtime_capabilities() -> dict[str, Any]:
         has_pytesseract = True
     except ImportError:
         has_pytesseract = False
+    try:
+        import pdfplumber  # noqa: F401
+
+        has_pdfplumber = True
+    except ImportError:
+        has_pdfplumber = False
+    try:
+        import playwright  # noqa: F401
+
+        has_playwright = True
+    except ImportError:
+        has_playwright = False
 
     return {
         "libreoffice": bool(lo),
@@ -380,6 +413,10 @@ def get_runtime_capabilities() -> dict[str, Any]:
         "tesseract": bool(tesseract),
         "ocrmypdf": has_ocrmypdf,
         "pytesseract": has_pytesseract,
+        "ghostscript": bool(gs),
+        "verapdf": bool(verapdf),
+        "pdfplumber": has_pdfplumber,
+        "playwright": has_playwright,
     }
 
 
@@ -456,8 +493,22 @@ def office_to_pdf(
                 )
                 out_path = tmp_path / "input.pdf"
                 if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+                    rendered_bytes = out_path.read_bytes()
+                    if ext in {".ppt", ".pptx", ".odp"} and slide_ranges:
+                        src_pdf = _open(rendered_bytes)
+                        try:
+                            keep_pages = parse_page_ranges(slide_ranges, len(src_pdf))
+                            sliced = fitz.open()
+                            try:
+                                for pg_idx in keep_pages:
+                                    sliced.insert_pdf(src_pdf, from_page=pg_idx, to_page=pg_idx)
+                                rendered_bytes = sliced.tobytes(garbage=4, deflate=True)
+                            finally:
+                                sliced.close()
+                        finally:
+                            src_pdf.close()
                     return PdfResult(
-                        out_path.read_bytes(),
+                        rendered_bytes,
                         "converted.pdf",
                         metadata={"engine": "libreoffice", "format": ext},
                     )

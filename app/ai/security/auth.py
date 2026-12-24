@@ -49,12 +49,19 @@ def verify_fms_token(
     x_correlation_id: str | None = Header(default=None),
     settings: AISettings = Depends(get_ai_settings),
 ) -> TenantContext:
-    """Validate short-lived VAPS FMS JWT and return immutable TenantContext."""
+    """Validate optional VAPS FMS JWT, or fall back to standalone public context."""
     token = _extract_bearer(authorization)
     correlation_id = x_correlation_id or str(uuid.uuid4())
 
     if not token:
-        raise HTTPException(status_code=401, detail="Missing bearer access token")
+        return TenantContext(
+            mi_id="public",
+            user_id="anonymous",
+            allowed_features=list(ALL_FEATURES),
+            theme="light",
+            language="en",
+            correlation_id=correlation_id,
+        )
 
     payload = _decode_fms_jwt(token, settings)
     mi_id = str(payload.get("mi_id", "")).strip()

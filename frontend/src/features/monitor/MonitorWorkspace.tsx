@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Unlock,
 } from "lucide-react";
+import { PasswordInput } from "../../components/pdf/PasswordInput";
 import { formatBytes } from "../../components/workflow/FileList";
 import {
   downloadMonitorExport,
@@ -120,17 +121,12 @@ export const MonitorWorkspace: React.FC = () => {
         </div>
 
         <form onSubmit={handleUnlock} className="mt-5 space-y-4">
-          <label className="block text-xs font-semibold text-[#0d4073] dark:text-slate-200">
-            Monitoring Password
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter PAPERFORGE_MONITOR_PASSWORD"
-              className="mt-1.5 w-full rounded-xl border border-[#d9dce1] bg-[#ecf0f5]/60 px-3 py-2.5 text-sm outline-none focus:border-[#0463c2] dark:border-slate-700 dark:bg-slate-800"
-            />
-          </label>
+          <PasswordInput
+            label="Monitoring Password"
+            value={password}
+            onChange={setPassword}
+            placeholder="Enter PAPERFORGE_MONITOR_PASSWORD"
+          />
           {authError && (
             <div className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
               {authError}
@@ -284,6 +280,7 @@ export const MonitorWorkspace: React.FC = () => {
           >
             <option value="all">All Categories</option>
             <option value="pdf_tool">PDF &amp; Office Tools</option>
+            <option value="batch_item">Batch Queue Items</option>
             <option value="ai_feature">AI Features</option>
             <option value="http">HTTP Requests</option>
             <option value="security">Security &amp; Auth</option>
@@ -350,8 +347,29 @@ export const MonitorWorkspace: React.FC = () => {
                       ? `${ev.input_bytes !== undefined ? formatBytes(ev.input_bytes) : "—"} → ${ev.output_bytes !== undefined ? formatBytes(ev.output_bytes) : "—"}`
                       : "—"}
                   </td>
-                  <td className="max-w-xs truncate px-3 py-2 text-slate-500" title={ev.detail || JSON.stringify(ev.metadata || "")}>
-                    {ev.detail || (ev.metadata ? JSON.stringify(ev.metadata) : ev.http_status ? `HTTP ${ev.http_status}` : "—")}
+                  <td className="max-w-md px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
+                    {ev.detail ? (
+                      <span className="block break-words">{ev.detail}</span>
+                    ) : ev.metadata ? (
+                      <div className="space-y-0.5">
+                        {ev.metadata.quality_report && (
+                          <span className="inline-flex rounded bg-[#d6e5f5] px-1.5 py-0.5 font-semibold text-[#0463c2] dark:bg-[#0d4073] dark:text-sky-200">
+                            QA: {ev.metadata.quality_report.quality_score}/100 ({ev.metadata.quality_report.status}) · Recall {Math.round((ev.metadata.quality_report.text_recall || 0) * 100)}% · Pages {ev.metadata.quality_report.source_pages}→{ev.metadata.quality_report.output_pages}
+                          </span>
+                        )}
+                        <span className="block truncate font-mono text-[10px] text-slate-500" title={JSON.stringify(ev.metadata)}>
+                          {ev.metadata.engine_used ? `engine=${ev.metadata.engine_used} ` : ""}
+                          {ev.metadata.ai_provider ? `ai=${ev.metadata.ai_provider} ` : ""}
+                          {ev.metadata.tables_repaired !== undefined ? `tables=${ev.metadata.tables_repaired} ` : ""}
+                          {ev.metadata.pdfa_level ? `pdfa=${ev.metadata.pdfa_level} ` : ""}
+                          {!ev.metadata.engine_used && !ev.metadata.quality_report && JSON.stringify(ev.metadata).slice(0, 120)}
+                        </span>
+                      </div>
+                    ) : ev.http_status ? (
+                      `HTTP ${ev.http_status}`
+                    ) : (
+                      "—"
+                    )}
                   </td>
                 </tr>
               ))}

@@ -97,11 +97,33 @@ Open `http://localhost:8010/` (PDF Tools) or `http://localhost:8010/ai` (AI Docu
 
 ## 5. Run with Docker Compose (Production behind Host Nginx)
 
-`docker-compose.yml` runs ephemeral `redis` (with healthcheck) and `paperforge` (4 Uvicorn workers, PaddleOCR, LibreOffice, `tmpfs` `/tmp/ai_doc_jobs`) bound to `127.0.0.1:8010:8000` for your host Nginx reverse proxy (`/etc/nginx/sites-available/fms` on port `5008` SSL):
+`docker-compose.yml` runs ephemeral `redis` (with healthcheck) and `paperforge` (4 Uvicorn workers, headless LibreOffice, Tesseract OCR, Ghostscript PDF/A, `pdfplumber`, `tmpfs` `/tmp/ai_doc_jobs`) bound to `127.0.0.1:8010:8000` for your host Nginx reverse proxy (`/etc/nginx/sites-available/fms` on port `5008` SSL):
 
 ```powershell
 docker compose up --build -d
 ```
+
+### Worker Queues & Stateless Conversion Configuration
+- `PAPERFORGE_PDF_WORKER_CONCURRENCY` (default `4`): PyMuPDF, Split, Merge, PDF/A, Image extraction.
+- `PAPERFORGE_OFFICE_WORKER_CONCURRENCY` (default `2`): Headless LibreOffice (`DOC/DOCX/ODT/RTF`, `XLS/XLSX/ODS`, `PPT/PPTX/ODP`).
+- `PAPERFORGE_OCR_WORKER_CONCURRENCY` (default `2`): Tesseract/OCRmyPDF & scanned document pipelines.
+- `PAPERFORGE_HTML_WORKER_CONCURRENCY` (default `2`): SSRF-safe URL fetch, HTML/Playwright/PyMuPDF Story rendering.
+- `PAPERFORGE_MAX_BATCH_FILES` (default `250`), `PAPERFORGE_MAX_BATCH_BYTES` (default `500 MB`), `PAPERFORGE_MAX_PDF_PAGES` (default `250`).
+- `PAPERFORGE_BATCH_TTL_SECONDS` (default `1800`): Automatic Redis + disk cleanup for stateless batches and expiring signed download tokens (`?dt=`).
+
+### Batch, Chunked Upload & Orchestrator API Endpoints
+- `GET /api/v1/orchestrator/queues` — Live queue worker stats and configured file/batch/page limits.
+- `POST /api/v1/uploads/chunks/init` — Initialize a resumable chunked upload session (`{ tool, filename, total_size, total_chunks }`).
+- `PUT /api/v1/uploads/chunks/{upload_id}/{chunk_index}` — Upload individual binary chunks (`multipart/form-data`).
+- `POST /api/v1/uploads/chunks/{upload_id}/complete` — Reassemble and validate staged upload, returning `{ staged_key, filename, size_bytes }`.
+- `POST /api/v1/batches` — Create and dispatch a stateless multi-file conversion batch (`files` and/or `staged_items` JSON).
+- `GET /api/v1/batches/{batch_id}` — Poll live batch and per-file task progress (`queued | processing | completed | partial | failed | cancelled`); supports browser-refresh reconnection within TTL.
+- `POST /api/v1/batches/{batch_id}/retry?task_id=...` — Retry all failed tasks or one specific `task_id`.
+- `POST /api/v1/batches/{batch_id}/cancel?task_id=...` — Cancel all queued tasks or one specific `task_id`.
+- `GET /api/v1/batches/{batch_id}/zip?dt=...` — Download all completed files in the batch as a single ZIP archive.
+- `GET /api/v1/batches/{batch_id}/report?format=csv|json&dt=...` — Download batch status & failure report.
+- `GET /api/v1/batches/{batch_id}/items/{task_id}/result` & `/preview` — Download or preview individual batch task outputs.
+- `DELETE /api/v1/batches/{batch_id}` — Immediately purge temporary batch files and metadata.
 
 ---
 

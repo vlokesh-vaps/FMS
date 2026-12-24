@@ -163,3 +163,108 @@ def test_edit_preview_and_job_preview_endpoints():
     assert docx_prev.status_code == 200
     assert "html" in docx_prev.json()
     assert docx_prev.json()["image_count"] >= 1
+
+
+def _multi_page_chrome_pdf() -> bytes:
+    """Create a 4-page PDF with alternating headers, footers, sequential page numbers starting at 242, headings, lists & 1 real table."""
+    doc = fitz.open()
+    for idx in range(4):
+        page = doc.new_page(width=612, height=792)
+        pnum = 242 + idx
+        if idx % 2 == 0:
+            page.insert_text((40, 42), "MODULE - 2", fontsize=9)
+            page.insert_text((470, 42), "Photosynthesis", fontsize=9)
+            page.insert_text((40, 756), f"BIOLOGY  {pnum}", fontsize=9)
+        else:
+            page.insert_text((40, 42), "Photosynthesis", fontsize=9)
+            page.insert_text((470, 42), "MODULE - 2", fontsize=9)
+            page.insert_text((40, 756), f"{pnum}  BIOLOGY", fontsize=9)
+
+        page.insert_text((50, 110), f"{idx + 1}.1 SECTION HEADING", fontsize=15)
+        page.insert_text((50, 145), "Plants convert solar energy into chemical energy using chlorophyll pigments.", fontsize=10.5)
+        page.insert_text((55, 175), "z  first key objective item", fontsize=10.5)
+        page.insert_text((55, 195), "z  second key objective item", fontsize=10.5)
+
+        # Real bordered 3x2 table on page 2 only
+        if idx == 1:
+            trect = fitz.Rect(50, 230, 500, 320)
+            page.draw_rect(trect, color=(0, 0, 0), width=1)
+            page.draw_line((50, 260), (500, 260), color=(0, 0, 0), width=1)
+            page.draw_line((50, 290), (500, 290), color=(0, 0, 0), width=1)
+            page.draw_line((260, 230), (260, 320), color=(0, 0, 0), width=1)
+            page.insert_text((60, 250), "Stage", fontsize=10)
+            page.insert_text((270, 250), "Site", fontsize=10)
+            page.insert_text((60, 280), "Light Reaction", fontsize=10)
+            page.insert_text((270, 280), "Thylakoid", fontsize=10)
+            page.insert_text((60, 310), "Dark Reaction", fontsize=10)
+            page.insert_text((270, 310), "Stroma", fontsize=10)
+
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+def test_pdf_to_docx_headers_footers_page_numbers_styles_and_modes():
+    pdf_bytes = _multi_page_chrome_pdf()
+
+    for mode in ("advanced", "editable", "visual"):
+        res, stats = convert_pdf_to_docx_advanced(pdf_bytes, mode=mode, ai_enhance=False, roundtrip_qa=True)
+        assert res.content and len(res.content) > 5000
+        qa = stats.quality_report
+        assert qa["source_pages"] == 4
+        assert qa["text_recall"] >= 0.85, f"{mode}: low recall {qa['text_recall']}"
+        assert qa["duplicate_warning"] is False, f"{mode}: unexpected duplicate warning"
+        assert qa["header_count"] >= 1, f"{mode}: missing headers"
+        assert qa["footer_count"] >= 1, f"{mode}: missing footers"
+        assert qa["page_number_fields"] >= 1, f"{mode}: missing PAGE fields"
+        assert stats.page_number_start == 242, f"{mode}: wrong start page {stats.page_number_start}"
+        assert len(stats.page_classifications) == 4
+
+        doc = Document(io.BytesIO(res.content))
+        style_names = {p.style.name for p in doc.paragraphs if p.style and p.text.strip()}
+        assert style_names - {"Normal"}, f"{mode}: expected semantic styles beyond Normal, got {style_names}"
+        assert qa["quality_score"] >= 75
+
+        # Ensure editable & smart-hybrid don't spam layout tables (only 1 genuine table exists!)
+        if mode in ("advanced", "editable"):
+            assert len(doc.tables) <= 3, f"{mode}: too many tables ({len(doc.tables)})"
+
+        # Check OOXML zip opens cleanly and contains header/footer parts
+        with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            names = zf.namelist()
+            assert any(n.startswith("word/header") for n in names)
+            assert any(n.startswith("word/footer") for n in names)
+
+
+def test_pdf_to_docx_visual_replica_and_styled_editable_colors():
+    doc = fitz.open()
+    for idx in range(2):
+        page = doc.new_page(width=612, height=792)
+        # Magenta banner box with white heading text
+        shape = page.new_shape()
+        shape.draw_rect(fitz.Rect(48, 80, 320, 106))
+        shape.finish(color=(0.84, 0.0, 0.50), fill=(0.84, 0.0, 0.50))
+        shape.draw_rect(fitz.Rect(48, 125, 520, 175))
+        shape.finish(color=(0.55, 0.1, 0.35), fill=(0.98, 0.92, 0.95))
+        shape.commit()
+        page.insert_text((56, 98), f"11.{idx + 1} PHOTOSYNTHESIS", fontsize=13, color=(1, 1, 1))
+        page.insert_text((58, 152), "Important highlighted note inside shaded pink callout box.", fontsize=10.5, color=(0.1, 0.1, 0.1))
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # Option 1: Styled Editable Word
+    ed_res, ed_stats = convert_pdf_to_docx_advanced(pdf_bytes, mode="advanced", ai_enhance=False, roundtrip_qa=False)
+    assert ed_stats.engine_used == "styled-editable-word"
+    with zipfile.ZipFile(io.BytesIO(ed_res.content)) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8", "ignore")
+        assert "w:shd" in doc_xml, "Expected colored shading XML on heading/callout in Editable Word mode"
+
+    # Option 2: Exact Visual Replica DOCX
+    vr_res, vr_stats = convert_pdf_to_docx_advanced(pdf_bytes, mode="visual_replica", ai_enhance=False, roundtrip_qa=False)
+    assert vr_stats.engine_used == "exact-visual-replica"
+    assert vr_stats.image_based_pages == [1, 2]
+    vr_doc = Document(io.BytesIO(vr_res.content))
+    assert len(vr_doc.sections) == 2
+    with zipfile.ZipFile(io.BytesIO(vr_res.content)) as zf:
+        media = [n for n in zf.namelist() if n.startswith("word/media/")]
+        assert len(media) == 2

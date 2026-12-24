@@ -238,3 +238,157 @@ export async function downloadMonitorExport(token: string, vaultOnly = false): P
   if (!res.ok) throw new Error("Failed to export monitor logs");
   return res.blob();
 }
+
+export interface BatchItemStatus {
+  task_id: string;
+  filename: string;
+  size_bytes: number;
+  status: "queued" | "processing" | "completed" | "failed" | "cancelled";
+  progress: number;
+  error?: string | null;
+  result_names: string[];
+  result_types: string[];
+  result_sizes: number[];
+  download_url?: string | null;
+  item_urls: string[];
+  preview_url?: string | null;
+  metadata?: Record<string, any>;
+  duration_ms: number;
+  attempts: number;
+}
+
+export interface BatchStatus {
+  batch_id: string;
+  tool: string;
+  tenant_id: string;
+  status: "queued" | "processing" | "completed" | "partial" | "failed" | "cancelled";
+  progress: number;
+  total_files: number;
+  completed_files: number;
+  failed_files: number;
+  cancelled_files: number;
+  processing_files: number;
+  queued_files: number;
+  total_bytes: number;
+  output_bytes: number;
+  created_at: number;
+  expires_at: number;
+  zip_download_url?: string | null;
+  report_download_url?: string | null;
+  items: BatchItemStatus[];
+}
+
+export interface QueueMetrics {
+  queues: Array<{
+    name: string;
+    concurrency_limit: number;
+    active: number;
+  }>;
+  limits: {
+    max_upload_bytes: number;
+    max_batch_files: number;
+    max_batch_bytes: number;
+    max_pdf_pages: number;
+    chunk_size_bytes: number;
+    task_timeout_seconds: number;
+    batch_ttl_seconds: number;
+  };
+}
+
+export async function getOrchestratorQueues(): Promise<QueueMetrics> {
+  const res = await fetch("/api/v1/orchestrator/queues");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function uploadFileChunked(
+  tool: string,
+  file: File,
+  chunkSizeBytes = 2 * 1024 * 1024,
+  onProgress?: (pct: number) => void
+): Promise<{ staged_key: string; filename: string; size_bytes: number }> {
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSizeBytes));
+  const initRes = await fetch("/api/v1/uploads/chunks/init", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      tool,
+      filename: file.name,
+      total_size: file.size,
+      total_chunks: totalChunks,
+    }),
+  });
+  const initBody = await initRes.json().catch(() => ({}));
+  if (!initRes.ok) throw new Error(humanizeApiError(initBody.detail, initRes.status));
+  const uploadId: string = initBody.upload_id;
+  const serverChunkSize: number = initBody.chunk_size_bytes || chunkSizeBytes;
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    const start = idx * serverChunkSize;
+    const end = Math.min(file.size, start + serverChunkSize);
+    const slice = file.slice(start, end);
+    const form = new FormData();
+    form.append("chunk", slice, `${file.name}.part${idx}`);
+    const putRes = await fetch(`/api/v1/uploads/chunks/${uploadId}/${idx}`, {
+      method: "PUT",
+      body: form,
+    });
+    const putBody = await putRes.json().catch(() => ({}));
+    if (!putRes.ok) throw new Error(humanizeApiError(putBody.detail, putRes.status));
+    onProgress?.(Math.round(((idx + 1) / totalChunks) * 100));
+  }
+
+  const doneRes = await fetch(`/api/v1/uploads/chunks/${uploadId}/complete`, { method: "POST" });
+  const doneBody = await doneRes.json().catch(() => ({}));
+  if (!doneRes.ok) throw new Error(humanizeApiError(doneBody.detail, doneRes.status));
+  return doneBody;
+}
+
+export async function createBatch(form: FormData): Promise<BatchStatus> {
+  const res = await fetch("/api/v1/batches", { method: "POST", body: form });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function getBatch(batchId: string): Promise<BatchStatus> {
+  const res = await fetch(`/api/v1/batches/${encodeURIComponent(batchId)}`);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function retryBatch(batchId: string, taskId?: string): Promise<BatchStatus> {
+  const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : "";
+  const res = await fetch(`/api/v1/batches/${encodeURIComponent(batchId)}/retry${qs}`, {
+    method: "POST",
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function cancelBatch(batchId: string, taskId?: string): Promise<BatchStatus> {
+  const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : "";
+  const res = await fetch(`/api/v1/batches/${encodeURIComponent(batchId)}/cancel${qs}`, {
+    method: "POST",
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function previewBatchItemDocx(previewUrl: string): Promise<DocxPreviewResult> {
+  const res = await fetch(previewUrl);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body;
+}
+
+export async function previewBatchItemStructured<T = Record<string, unknown>>(previewUrl: string): Promise<T> {
+  const res = await fetch(previewUrl);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body as T;
+}

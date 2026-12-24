@@ -17,7 +17,21 @@ class Settings(BaseSettings):
     libreoffice_path: str = ""
     ocr_engine: str = "auto"
     max_upload_bytes: int = 100 * 1024 * 1024
-    job_retention_hours: int = 24
+    max_batch_files: int = 250
+    max_batch_bytes: int = 500 * 1024 * 1024
+    max_pdf_pages: int = 250
+    chunk_size_bytes: int = 2 * 1024 * 1024
+    job_retention_hours: int = 2
+    batch_ttl_seconds: int = 1800
+    task_timeout_seconds: int = 180
+    pdf_worker_concurrency: int = 4
+    office_worker_concurrency: int = 2
+    ocr_worker_concurrency: int = 2
+    html_worker_concurrency: int = 2
+    redis_url: str = ""
+    download_signing_secret: str = "paperforge-download-secret-change-in-prod"
+    download_token_ttl_seconds: int = 900
+    clamav_enabled: bool = False
     cors_origins: str = "http://localhost:8010,https://fmsstagging.vapstech.com:5008"
 
     # Optional S3-compatible storage. LocalStorage is used when these are absent.

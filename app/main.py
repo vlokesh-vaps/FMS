@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 import warnings
@@ -22,10 +23,13 @@ from fastapi.staticfiles import StaticFiles
 from .ai.config import get_ai_settings
 from .ai.router import ai_router
 from .ai.utils.temp_storage import cleanup_expired_temp_dirs
+from .batch import BatchManager
 from .config import get_settings
 from .conversions_advanced import render_pptx_preview, render_xlsx_preview
 from .jobs import JobStore
 from .monitoring import get_monitor
+from .orchestrator import get_orchestrator
+from .validation import enforce_http_upload_validation
 from .advanced_ops import (
     compare, edit, get_runtime_capabilities, html_to_pdf, images_to_pdf, inspect_pdf, office_to_pdf, organize,
     page_numbers as add_page_numbers, pdf_to_docx, pdf_to_jpg, pdf_to_pdfa, pdf_to_pptx,
@@ -38,7 +42,27 @@ from .storage import build_storage
 settings = get_settings()
 storage = build_storage(settings)
 jobs = JobStore(storage, settings)
+batch_manager = BatchManager(storage, settings)
 monitor = get_monitor(settings)
+
+
+def _resolve_tenant_id(request: Request) -> str:
+    """Resolve isolated tenant ID from optional FMS JWT Bearer token or X-Tenant-ID header."""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth.split(" ", 1)[1].strip()
+        try:
+            from .ai.security.auth import decode_fms_token
+
+            ctx = decode_fms_token(token, get_ai_settings())
+            if ctx.mi_id:
+                return ctx.mi_id
+        except Exception:
+            pass
+    hdr = (request.headers.get("x-tenant-id") or "").strip()
+    if hdr:
+        return "".join(ch for ch in hdr if ch.isalnum() or ch in ("-", "_"))[:48] or "public"
+    return "public"
 
 
 @asynccontextmanager
@@ -48,6 +72,8 @@ async def lifespan(_: FastAPI):
     async def _periodic_temp_sweeper():
         while True:
             await asyncio.sleep(ai_cfg.temp_sweep_interval_seconds)
+            jobs.cleanup_expired()
+            batch_manager.cleanup_expired()
             cleanup_expired_temp_dirs(ai_cfg)
 
     sweeper_task = asyncio.create_task(_periodic_temp_sweeper())
@@ -56,6 +82,7 @@ async def lifespan(_: FastAPI):
     finally:
         sweeper_task.cancel()
         jobs.cleanup_expired()
+        batch_manager.cleanup_expired()
         cleanup_expired_temp_dirs(ai_cfg)
 
 
@@ -106,6 +133,26 @@ async def list_tools() -> list[dict[str, str]]:
 @app.get("/api/v1/capabilities")
 async def runtime_capabilities():
     return get_runtime_capabilities()
+
+
+@app.get("/api/v1/orchestrator/queues")
+async def orchestrator_queues():
+    orch = get_orchestrator(settings)
+    return {
+        "queues": [
+            {"name": q.name, "concurrency_limit": q.concurrency_limit, "active": q.active}
+            for q in orch.status_snapshot()
+        ],
+        "limits": {
+            "max_upload_bytes": settings.max_upload_bytes,
+            "max_batch_files": settings.max_batch_files,
+            "max_batch_bytes": settings.max_batch_bytes,
+            "max_pdf_pages": settings.max_pdf_pages,
+            "chunk_size_bytes": settings.chunk_size_bytes,
+            "task_timeout_seconds": settings.task_timeout_seconds,
+            "batch_ttl_seconds": settings.batch_ttl_seconds,
+        },
+    }
 
 
 async def read_file(file: UploadFile) -> bytes:
@@ -219,6 +266,11 @@ async def create_job(
     use_ocr: bool = Form(False),
     conversion_mode: str = Form("advanced"),
     preserve_diagrams: bool = Form(True),
+    preserve_tables: bool = Form(True),
+    preserve_images: bool = Form(True),
+    preserve_layout: bool = Form(True),
+    auto_ocr: bool = Form(True),
+    roundtrip_qa: bool = Form(True),
     fix_formatting: bool = Form(True),
     compact_layout: bool = Form(True),
     ai_enhance: bool = Form(True),
@@ -270,24 +322,30 @@ async def create_job(
         raise HTTPException(400, "This tool accepts one PDF file")
     contents = [await read_file(file) for file in files]
     named_contents = [(file.filename or f"file-{idx}", data) for idx, (file, data) in enumerate(zip(files, contents), 1)]
+    for fname, data in named_contents:
+        enforce_http_upload_validation(data, fname, tool, settings)
     orig_size = sum(len(c) for c in contents) or len(html_content.encode("utf-8"))
     job = await jobs.create(tool, original_bytes=orig_size)
+
+    def _safe_stem(filename: str) -> str:
+        raw = Path(filename).name
+        stem = Path(raw).stem.strip()
+        cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", stem)
+        return cleaned or "document"
 
     def _run_batch(fn):
         from .pdf_ops import PdfResult
 
-        if len(named_contents) == 1:
-            return fn(named_contents[0][1])
         results: list[PdfResult] = []
         for fname, data in named_contents:
-            stem = Path(fname).stem or "document"
+            stem = _safe_stem(fname)
             out = fn(data)
             items = out if isinstance(out, list) else [out]
             for item in items:
                 ext = Path(item.filename).suffix
                 out_name = f"{stem}-{item.filename}" if len(items) > 1 else f"{stem}{ext}"
                 results.append(PdfResult(item.content, out_name, item.media_type, metadata=item.metadata))
-        return results
+        return results[0] if len(results) == 1 else results
 
     if tool == "merge":
         operation, payload = merge, contents
@@ -316,6 +374,11 @@ async def create_job(
                     fix_formatting=fix_formatting,
                     compact_layout=compact_layout,
                     ai_enhance=ai_enhance,
+                    preserve_tables=preserve_tables,
+                    preserve_images=preserve_images,
+                    preserve_layout=preserve_layout,
+                    auto_ocr=auto_ocr,
+                    roundtrip_qa=roundtrip_qa,
                 )
             ),
             None,
@@ -511,8 +574,484 @@ async def create_job(
     else:
         operation, payload = images_zip, contents[0]
 
-    background_tasks.add_task(jobs.run, job, operation, payload)
+    job_options = {"use_ocr": use_ocr, "ocr_searchable": ocr_searchable}
+    if len(named_contents) == 1 and tool not in {"merge", "compare", "metadata"}:
+        from .pdf_ops import PdfResult
+
+        input_stem = _safe_stem(named_contents[0][0])
+        base_op = operation
+
+        def _preserve_filename_op(arg):
+            res = base_op(arg)
+            if isinstance(res, list):
+                if len(res) == 1:
+                    item = res[0]
+                    ext = Path(item.filename).suffix
+                    return [PdfResult(item.content, f"{input_stem}{ext}", item.media_type, metadata=item.metadata)]
+                return [
+                    PdfResult(
+                        item.content,
+                        f"{input_stem}-{item.filename}" if not item.filename.startswith(f"{input_stem}-") else item.filename,
+                        item.media_type,
+                        metadata=item.metadata,
+                    )
+                    for item in res
+                ]
+            ext = Path(res.filename).suffix
+            return PdfResult(res.content, f"{input_stem}{ext}", res.media_type, metadata=res.metadata)
+
+        operation = _preserve_filename_op
+
+    background_tasks.add_task(jobs.run, job, operation, payload, job_options)
     return jobs.response(job)
+
+
+def _build_single_file_operation(tool: str, filename: str, data: bytes, opts: dict[str, Any]):
+    """Construct a per-file conversion callable shared between single jobs & stateless batch tasks."""
+    if tool == "split":
+        return lambda _: split(data, opts.get("ranges"), bool(opts.get("every_page")), bool(opts.get("merge_ranges")))
+    if tool == "rotate":
+        return lambda _: rotate(data, int(opts.get("degrees", 90)), opts.get("page_numbers"), opts.get("per_page_rotations"))
+    if tool == "compress":
+        return lambda _: compress(data, str(opts.get("quality", "recommended")))
+    if tool == "pdf-to-word":
+        return lambda _: pdf_to_docx(
+            data,
+            use_ocr=bool(opts.get("use_ocr", False)),
+            mode=str(opts.get("conversion_mode", "advanced")),
+            preserve_diagrams=bool(opts.get("preserve_diagrams", True)),
+            fix_formatting=bool(opts.get("fix_formatting", True)),
+            compact_layout=bool(opts.get("compact_layout", True)),
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+            preserve_tables=bool(opts.get("preserve_tables", True)),
+            preserve_images=bool(opts.get("preserve_images", True)),
+            preserve_layout=bool(opts.get("preserve_layout", True)),
+            auto_ocr=bool(opts.get("auto_ocr", True)),
+            roundtrip_qa=bool(opts.get("roundtrip_qa", True)),
+        )
+    if tool == "pdf-to-excel":
+        return lambda _: pdf_to_xlsx(
+            data,
+            page_ranges=opts.get("ranges"),
+            merge_sheets=bool(opts.get("merge_sheets", False)),
+            use_ocr=bool(opts.get("use_ocr", False)),
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+        )
+    if tool == "pdf-to-powerpoint":
+        return lambda _: pdf_to_pptx(
+            data,
+            mode=str(opts.get("pptx_mode", "hybrid")),
+            page_ranges=opts.get("ranges"),
+            use_ocr=bool(opts.get("use_ocr", False)),
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+        )
+    if tool == "pdf-to-jpg":
+        return lambda _: pdf_to_jpg(
+            data,
+            int(opts.get("dpi", 150)),
+            str(opts.get("image_format", "jpg")),
+            int(opts.get("image_quality", 88)),
+            opts.get("ranges"),
+            mode=str(opts.get("jpg_mode", "pages")),
+        )
+    if tool == "images-to-pdf":
+        return lambda _: images_to_pdf(
+            [(filename, data)],
+            str(opts.get("page_size", "a4")),
+            str(opts.get("orientation", "portrait")),
+            float(opts.get("margin", 24)),
+            None,
+            False,
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+            ocr_searchable=bool(opts.get("ocr_searchable", False)),
+        )
+    if tool in {"word-to-pdf", "excel-to-pdf", "powerpoint-to-pdf"}:
+        default_ext = {"word-to-pdf": ".docx", "excel-to-pdf": ".xlsx", "powerpoint-to-pdf": ".pptx"}[tool]
+        ext = Path(filename).suffix.lower() or default_ext
+        sheets_raw = str(opts.get("sheet_names", "") or "")
+        sheets = [s.strip() for s in sheets_raw.split(",") if s.strip()] or None
+        return lambda _: office_to_pdf(
+            data,
+            ext,
+            page_size=str(opts.get("page_size", "a4")),
+            orientation=str(opts.get("orientation", "portrait")),
+            margin=float(opts.get("margin", 24)),
+            sheet_names=sheets,
+            fit_columns=bool(opts.get("fit_columns", False)),
+            fit_page=bool(opts.get("fit_page", False)),
+            slide_ranges=opts.get("slide_ranges"),
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+        )
+    if tool == "html-to-pdf":
+        return lambda _: html_to_pdf(
+            html_bytes=data if data else None,
+            html_content=str(opts.get("html_content", "")),
+            html_url=str(opts.get("html_url", "")),
+            page_size=str(opts.get("page_size", "a4")),
+            orientation=str(opts.get("orientation", "portrait")),
+            margin=float(opts.get("margin", 36)),
+            ai_enhance=bool(opts.get("ai_enhance", True)),
+        )
+    if tool == "pdf-to-pdfa":
+        return lambda _: pdf_to_pdfa(
+            data,
+            level=str(opts.get("pdfa_level", "2b")),
+            flatten_annotations=bool(opts.get("flatten_annotations", True)),
+        )
+    if tool == "protect":
+        return lambda _: protect(data, str(opts.get("password", "")))
+    if tool == "unlock":
+        return lambda _: unlock(data, str(opts.get("password", "")))
+    if tool == "watermark":
+        return lambda _: watermark(
+            data,
+            str(opts.get("watermark_text", "")),
+            opacity=float(opts.get("watermark_opacity", 0.22)),
+            color=str(opts.get("watermark_color", "#3b4d6b")),
+            rotation=int(opts.get("watermark_rotation", 45)),
+            position=str(opts.get("watermark_position", "center")),
+            page_ranges=opts.get("ranges"),
+            font_size=int(opts.get("watermark_font_size", 44)),
+            image_base64=str(opts.get("watermark_image", "")),
+        )
+    if tool == "page-numbers":
+        return lambda _: add_page_numbers(
+            data,
+            start=int(opts.get("start_number", 1)),
+            position=str(opts.get("number_position", "bottom-center")),
+            number_format=str(opts.get("number_format", "1")),
+            start_page=int(opts.get("start_page", 1)),
+            end_page=opts.get("end_page"),
+            skip_first=bool(opts.get("skip_first", False)),
+            page_ranges=opts.get("ranges"),
+            font_family=str(opts.get("font_family", "helv")),
+            font_size=int(opts.get("font_size", 10)),
+            color=str(opts.get("font_color", "#374151")),
+            opacity=float(opts.get("opacity", 1.0)),
+            margin_x=float(opts.get("margin_x", 36)),
+            margin_y=float(opts.get("margin_y", 24)),
+        )
+    if tool == "ocr":
+        return lambda _: ocr_pdf(
+            data,
+            language=str(opts.get("ocr_language", "eng")),
+            engine=str(opts.get("ocr_engine", "auto")),
+        )
+    if tool == "repair":
+        return lambda _: repair(data)
+    if tool == "extract-text":
+        return lambda _: _text_result(data)
+    if tool == "metadata":
+        return lambda _: _json_result(metadata(data))
+    if tool == "extract-images":
+        return lambda _: images_zip(data)
+    raise ValueError(f"Tool '{tool}' does not support per-file batch execution")
+
+
+# --- Chunked Upload Endpoints ---
+
+@app.post("/api/v1/uploads/chunks/init")
+async def init_chunk_upload(request: Request, payload: dict = Body(...)):
+    tenant_id = _resolve_tenant_id(request)
+    try:
+        session = batch_manager.init_chunk_upload(
+            tenant_id=tenant_id,
+            tool=str(payload.get("tool") or ""),
+            filename=str(payload.get("filename") or "upload.bin"),
+            total_size=int(payload.get("total_size") or 0),
+            total_chunks=int(payload.get("total_chunks") or 1),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "upload_id": session.upload_id,
+        "chunk_size_bytes": settings.chunk_size_bytes,
+        "total_chunks": session.total_chunks,
+    }
+
+
+@app.put("/api/v1/uploads/chunks/{upload_id}/{chunk_index}")
+async def upload_chunk(
+    upload_id: str,
+    chunk_index: int,
+    request: Request,
+    chunk: UploadFile = File(...),
+):
+    tenant_id = _resolve_tenant_id(request)
+    data = await chunk.read(settings.chunk_size_bytes * 2 + 1)
+    try:
+        session = batch_manager.save_chunk(upload_id, chunk_index, data, tenant_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"upload_id": upload_id, "received_chunks": session.received_chunks}
+
+
+@app.post("/api/v1/uploads/chunks/{upload_id}/complete")
+async def complete_chunk_upload(upload_id: str, request: Request):
+    tenant_id = _resolve_tenant_id(request)
+    try:
+        staged_key, filename, raw = batch_manager.finalize_chunk_upload(upload_id, tenant_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"staged_key": staged_key, "filename": filename, "size_bytes": len(raw)}
+
+
+# --- Stateless Batch Endpoints ---
+
+@app.post("/api/v1/batches", status_code=202)
+async def create_batch(
+    request: Request,
+    tool: str = Form(...),
+    files: list[UploadFile] = File(default=[]),
+    staged_items: str = Form("[]"),
+    ranges: str | None = Form(None),
+    every_page: bool = Form(False),
+    merge_ranges: bool = Form(False),
+    degrees: int = Form(90),
+    quality: str = Form("recommended"),
+    password: str = Form(""),
+    dpi: int = Form(150),
+    image_format: str = Form("jpg"),
+    image_quality: int = Form(88),
+    jpg_mode: str = Form("pages"),
+    page_size: str = Form("a4"),
+    orientation: str = Form("portrait"),
+    margin: float = Form(24),
+    ocr_searchable: bool = Form(False),
+    use_ocr: bool = Form(False),
+    conversion_mode: str = Form("advanced"),
+    preserve_diagrams: bool = Form(True),
+    preserve_tables: bool = Form(True),
+    preserve_images: bool = Form(True),
+    preserve_layout: bool = Form(True),
+    auto_ocr: bool = Form(True),
+    roundtrip_qa: bool = Form(True),
+    fix_formatting: bool = Form(True),
+    compact_layout: bool = Form(True),
+    ai_enhance: bool = Form(True),
+    merge_sheets: bool = Form(False),
+    pptx_mode: str = Form("hybrid"),
+    html_content: str = Form(""),
+    html_url: str = Form(""),
+    pdfa_level: str = Form("2b"),
+    flatten_annotations: bool = Form(True),
+    sheet_names: str = Form(""),
+    fit_columns: bool = Form(False),
+    fit_page: bool = Form(False),
+    slide_ranges: str | None = Form(None),
+    ocr_language: str = Form("eng"),
+    ocr_engine: str = Form("auto"),
+):
+    if tool not in {entry["id"] for entry in TOOLS}:
+        raise HTTPException(404, "Unknown tool")
+    tenant_id = _resolve_tenant_id(request)
+
+    named_files: list[tuple[str, bytes]] = []
+    for idx, f in enumerate(files, 1):
+        data = await read_file(f)
+        named_files.append((f.filename or f"file-{idx}", data))
+
+    try:
+        staged_list = json.loads(staged_items or "[]")
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "Invalid staged_items JSON") from exc
+
+    for entry in staged_list:
+        skey = str(entry.get("staged_key") or "")
+        fname = str(entry.get("filename") or "staged.bin")
+        if not skey or not skey.startswith(f"staged/{batch_manager._safe_id(tenant_id)}/") or not storage.exists(skey):
+            raise HTTPException(404, f"Staged upload not found: {fname}")
+        with storage.open(skey) as stream:
+            named_files.append((fname, stream.read()))
+        storage.delete(skey)
+
+    if tool == "html-to-pdf" and not named_files and (html_content.strip() or html_url.strip()):
+        named_files.append(("webpage.html", b""))
+
+    if not named_files:
+        raise HTTPException(400, "Upload at least one file to start a batch")
+
+    options = {
+        "ranges": ranges,
+        "every_page": every_page,
+        "merge_ranges": merge_ranges,
+        "degrees": degrees,
+        "quality": quality,
+        "password": password,
+        "dpi": dpi,
+        "image_format": image_format,
+        "image_quality": image_quality,
+        "jpg_mode": jpg_mode,
+        "page_size": page_size,
+        "orientation": orientation,
+        "margin": margin,
+        "ocr_searchable": ocr_searchable,
+        "use_ocr": use_ocr,
+        "conversion_mode": conversion_mode,
+        "preserve_diagrams": preserve_diagrams,
+        "preserve_tables": preserve_tables,
+        "preserve_images": preserve_images,
+        "preserve_layout": preserve_layout,
+        "auto_ocr": auto_ocr,
+        "roundtrip_qa": roundtrip_qa,
+        "fix_formatting": fix_formatting,
+        "compact_layout": compact_layout,
+        "ai_enhance": ai_enhance,
+        "merge_sheets": merge_sheets,
+        "pptx_mode": pptx_mode,
+        "html_content": html_content,
+        "html_url": html_url,
+        "pdfa_level": pdfa_level,
+        "flatten_annotations": flatten_annotations,
+        "sheet_names": sheet_names,
+        "fit_columns": fit_columns,
+        "fit_page": fit_page,
+        "slide_ranges": slide_ranges,
+        "ocr_language": ocr_language,
+        "ocr_engine": ocr_engine,
+    }
+    try:
+        batch = await batch_manager.create_and_start_batch(
+            tool=tool,
+            tenant_id=tenant_id,
+            files=named_files,
+            options=options,
+            operation_factory=lambda fname, raw, opt: _build_single_file_operation(tool, fname, raw, opt),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return batch_manager.serialize_batch(batch)
+
+
+@app.get("/api/v1/batches/{batch_id}")
+async def get_batch_status(batch_id: str, request: Request):
+    batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    return batch_manager.serialize_batch(batch)
+
+
+@app.post("/api/v1/batches/{batch_id}/retry")
+async def retry_batch_items(batch_id: str, request: Request, task_id: str | None = None):
+    tenant_id = _resolve_tenant_id(request)
+    existing = await batch_manager.get_batch(batch_id, tenant_id)
+    if not existing:
+        raise HTTPException(404, "Batch not found or expired")
+    tool_name = existing.tool
+    batch = await batch_manager.retry_failed(
+        batch_id,
+        tenant_id,
+        lambda fname, raw, opt: _build_single_file_operation(tool_name, fname, raw, opt),
+        task_id=task_id,
+    )
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    return batch_manager.serialize_batch(batch)
+
+
+@app.post("/api/v1/batches/{batch_id}/cancel")
+async def cancel_batch_items(batch_id: str, request: Request, task_id: str | None = None):
+    batch = await batch_manager.cancel_batch(batch_id, _resolve_tenant_id(request), task_id=task_id)
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    return batch_manager.serialize_batch(batch)
+
+
+@app.get("/api/v1/batches/{batch_id}/zip")
+async def download_batch_zip(batch_id: str, request: Request, dt: str | None = None):
+    tenant_id = _resolve_tenant_id(request)
+    batch = await batch_manager.get_batch(batch_id, tenant_id)
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    if dt is not None and not batch_manager.verify_download_token(batch_id, "__zip__", batch.tenant_id, dt):
+        raise HTTPException(403, "Invalid or expired download link")
+    archive = await asyncio.to_thread(batch_manager.build_success_zip, batch)
+    if not archive:
+        raise HTTPException(404, "No completed outputs available yet")
+    return StreamingResponse(
+        io.BytesIO(archive),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="fms-batch-{batch_id[:8]}.zip"'},
+    )
+
+
+@app.get("/api/v1/batches/{batch_id}/report")
+async def download_batch_report(batch_id: str, request: Request, format: str = "csv", dt: str | None = None):
+    batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    if dt is not None and not batch_manager.verify_download_token(batch_id, "__zip__", batch.tenant_id, dt):
+        raise HTTPException(403, "Invalid or expired download link")
+    content, fname, ctype = batch_manager.build_report(batch, fmt=format)
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type=ctype,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/v1/batches/{batch_id}/items/{task_id}/result")
+async def download_batch_item_result(
+    batch_id: str,
+    task_id: str,
+    request: Request,
+    index: int = 0,
+    dt: str | None = None,
+):
+    batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    if dt is not None and not batch_manager.verify_download_token(batch_id, task_id, batch.tenant_id, dt):
+        raise HTTPException(403, "Invalid or expired download link")
+    item = next((it for it in batch.items if it.task_id == task_id), None)
+    if not item or item.status != "completed" or index < 0 or index >= len(item.result_keys):
+        raise HTTPException(404, "Batch item output not found")
+    stream = storage.open(item.result_keys[index])
+    return StreamingResponse(
+        stream,
+        media_type=item.result_types[index],
+        headers={"Content-Disposition": f'attachment; filename="{item.result_names[index]}"'},
+    )
+
+
+@app.get("/api/v1/batches/{batch_id}/items/{task_id}/preview")
+async def preview_batch_item_result(
+    batch_id: str,
+    task_id: str,
+    request: Request,
+    page: int = 1,
+    dpi: int = 150,
+    dt: str | None = None,
+):
+    batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
+    if not batch:
+        raise HTTPException(404, "Batch not found or expired")
+    if dt is not None and not batch_manager.verify_download_token(batch_id, task_id, batch.tenant_id, dt):
+        raise HTTPException(403, "Invalid or expired download link")
+    item = next((it for it in batch.items if it.task_id == task_id), None)
+    if not item or item.status != "completed" or not item.result_keys:
+        raise HTTPException(404, "Completed batch item output not found")
+    with storage.open(item.result_keys[0]) as stream:
+        raw = stream.read()
+    name = (item.result_names[0] if item.result_names else "").lower()
+    if name.endswith(".docx"):
+        return await asyncio.to_thread(render_docx_preview, raw)
+    if name.endswith(".xlsx"):
+        return await asyncio.to_thread(render_xlsx_preview, raw)
+    if name.endswith(".pptx"):
+        return await asyncio.to_thread(render_pptx_preview, raw)
+    if name.endswith(".pdf"):
+        return await asyncio.to_thread(render_pdf_page, raw, page, dpi)
+    raise HTTPException(400, "Preview is only supported for PDF, DOCX, XLSX, and PPTX results")
+
+
+@app.delete("/api/v1/batches/{batch_id}", status_code=204)
+async def delete_batch_endpoint(batch_id: str, request: Request):
+    batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
+    if not batch:
+        raise HTTPException(404, "Batch not found")
+    batch_manager._delete_batch_files(batch)
+    return Response(status_code=204)
 
 
 def _text_result(data: bytes):
@@ -691,12 +1230,18 @@ async def add_iframe_csp_and_monitor(request: Request, call_next):
     if not skip_log and path.startswith("/api/"):
         category = "ai_feature" if path.startswith("/api/v1/ai/") else "http"
         status_lbl = "completed" if response.status_code < 400 else ("denied" if response.status_code in (401, 403) else "failed")
+        cl_hdr = response.headers.get("content-length")
+        out_b = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else None
+        in_hdr = request.headers.get("content-length")
+        in_b = int(in_hdr) if (in_hdr and in_hdr.isdigit()) else None
         monitor.record(
             category,
             f"{request.method} {path}",
             status_lbl,
             duration_ms=(time.perf_counter() - started) * 1000.0,
             http_status=response.status_code,
+            input_bytes=in_b,
+            output_bytes=out_b,
             client_ip=request.client.host if request.client else None,
         )
     return response

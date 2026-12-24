@@ -47,7 +47,7 @@ export const WorkspaceLayout: React.FC<WorkspaceLayoutProps> = ({
                 Back
               </button>
             )}
-            <div>
+            {/* <div>
               <div className="flex items-center gap-2">
                 <span className="text-base font-extrabold tracking-wide text-white">FMS</span>
                 <span className="h-0.5 w-5 rounded-full bg-[#ff9800]" />
@@ -55,67 +55,65 @@ export const WorkspaceLayout: React.FC<WorkspaceLayoutProps> = ({
               <p className="text-[10px] font-semibold uppercase tracking-wider text-[#d6e5f5]">
                 Document Suite
               </p>
-            </div>
+            </div> */}
           </div>
 
-          {/* Right Header Bar (#3a5999) */}
-          <div className="flex flex-1 flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-            <div>
-              <h1 className="text-sm font-bold uppercase tracking-wide text-white sm:text-base">
-                {title}
-              </h1>
-              {subtitle && <p className="text-[11px] text-[#d6e5f5]">{subtitle}</p>}
-            </div>
+            {/* Right Header Bar (#3a5999) */}
+            <div className="flex flex-1 flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+              <div>
+                <h1 className="text-sm font-bold uppercase tracking-wide text-white sm:text-base">
+                  {title}
+                </h1>
+                {subtitle && <p className="text-[11px] text-[#d6e5f5]">{subtitle}</p>}
+              </div>
 
-            <div className="flex items-center gap-2">
-              {!isEmbedded && (
-                <div className="flex rounded-lg border border-white/20 bg-[#0d4073]/70 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onSectionChange("pdf")}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                      section === "pdf"
-                        ? "bg-[#0463c2] text-white shadow-sm ring-1 ring-[#ff9800]/80"
-                        : "text-[#d6e5f5] hover:bg-[#205081] hover:text-white"
-                    }`}
-                  >
-                    <FileText className="h-3.5 w-3.5" /> FMS Tools
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSectionChange("ai")}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                      section === "ai"
-                        ? "bg-[#0463c2] text-white shadow-sm ring-1 ring-[#ff9800]/80"
-                        : "text-[#d6e5f5] hover:bg-[#205081] hover:text-white"
-                    }`}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" /> AI Intelligence
-                  </button>
-                </div>
-              )}
+              <div className="flex items-center gap-2">
+                {!isEmbedded && (
+                  <div className="flex rounded-lg border border-white/20 bg-[#0d4073]/70 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange("pdf")}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${section === "pdf"
+                          ? "bg-[#0463c2] text-white shadow-sm ring-1 ring-[#ff9800]/80"
+                          : "text-[#d6e5f5] hover:bg-[#205081] hover:text-white"
+                        }`}
+                    >
+                      <FileText className="h-3.5 w-3.5" /> FMS Tools
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSectionChange("ai")}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${section === "ai"
+                          ? "bg-[#0463c2] text-white shadow-sm ring-1 ring-[#ff9800]/80"
+                          : "text-[#d6e5f5] hover:bg-[#205081] hover:text-white"
+                        }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" /> AI Intelligence
+                    </button>
+                  </div>
+                )}
 
-              <button
-                type="button"
-                onClick={onReset}
-                title="Reset workspace"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/25 bg-[#205081] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#0d4073]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Reset</span>
-              </button>
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-label="Toggle theme"
-                className="rounded-lg border border-white/25 bg-[#205081] p-1.5 text-white hover:bg-[#0d4073]"
-              >
-                {theme === "dark" ? <Sun className="h-4 w-4 text-[#ff9800]" /> : <Moon className="h-4 w-4" />}
-              </button>
+                <button
+                  type="button"
+                  onClick={onReset}
+                  title="Reset workspace"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/25 bg-[#205081] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#0d4073]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  aria-label="Toggle theme"
+                  className="rounded-lg border border-white/25 bg-[#205081] p-1.5 text-white hover:bg-[#0d4073]"
+                >
+                  {theme === "dark" ? <Sun className="h-4 w-4 text-[#ff9800]" /> : <Moon className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-        <div className="h-[2px] w-full bg-[#ff9800]" />
+          <div className="h-[2px] w-full bg-[#ff9800]" />
       </header>
 
       <main className="mx-auto max-w-6xl px-4 py-6">{children}</main>

@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowLeft, ArrowRight, CheckCircle2, Download, Eye, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Download, Eye, Loader2, RotateCcw } from "lucide-react";
 import { formatBytes } from "./FileList";
 import { WarningBanner } from "../WarningBanner";
 
@@ -19,6 +19,7 @@ interface ResultPanelProps {
   downloadHref?: string;
   itemUrls?: Array<{ url: string; name: string }>;
   onPreview?: () => void;
+  previewLoading?: boolean;
   onProcessAnother: () => void;
   onBackToTools: () => void;
   chainOptions?: ChainOption[];
@@ -37,6 +38,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   downloadHref,
   itemUrls,
   onPreview,
+  previewLoading = false,
   onProcessAnother,
   onBackToTools,
   chainOptions,
@@ -100,10 +102,19 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
           {onPreview && (
             <button
               type="button"
+              disabled={previewLoading}
               onClick={onPreview}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold transition hover:bg-slate-100 disabled:cursor-wait disabled:opacity-75 dark:border-slate-700 dark:hover:bg-slate-800"
             >
-              <Eye className="h-3.5 w-3.5" /> Preview
+              {previewLoading ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0463c2]" /> Loading Preview…
+                </>
+              ) : (
+                <>
+                  <Eye className="h-3.5 w-3.5" /> Preview
+                </>
+              )}
             </button>
           )}
         </div>

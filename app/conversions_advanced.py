@@ -20,6 +20,10 @@ import base64
 import html
 import io
 import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import pymupdf as fitz
@@ -715,10 +719,19 @@ def pdf_to_xlsx_advanced(
 
     tables_detected = 0
     cv_tables_detected = 0
+    plumber_tables_detected = 0
     rows_extracted = 0
     ai_provider = ""
     used_titles: set[str] = set()
+    plumber_doc = None
     try:
+        try:
+            import pdfplumber
+
+            plumber_doc = pdfplumber.open(io.BytesIO(data))
+        except Exception:
+            plumber_doc = None
+
         pages = list(range(len(doc))) if not page_ranges else parse_page_ranges(page_ranges, len(doc))
         combined_sheet = wb.create_sheet("Combined Data") if merge_sheets else None
         combined_row_cursor = 1
@@ -738,6 +751,25 @@ def pdf_to_xlsx_advanced(
                         break
                 except Exception:
                     continue
+
+            if not extracted_rows and plumber_doc is not None and page_index < len(plumber_doc.pages):
+                try:
+                    p_page = plumber_doc.pages[page_index]
+                    p_tables = p_page.extract_tables() or []
+                    if not p_tables:
+                        p_tables = p_page.extract_tables(
+                            table_settings={"vertical_strategy": "text", "horizontal_strategy": "text"}
+                        ) or []
+                    if p_tables:
+                        plumber_tables_detected += len(p_tables)
+                        tables_detected += len(p_tables)
+                        for tbl in p_tables:
+                            for row in tbl or []:
+                                clean_row = [str(cell or "").replace("\n", " ").strip() for cell in row]
+                                if any(clean_row):
+                                    extracted_rows.append(clean_row)
+                except Exception:
+                    pass
 
             if not extracted_rows:
                 extracted_rows = _cluster_words_into_table(page)
@@ -824,12 +856,18 @@ def pdf_to_xlsx_advanced(
                 "sheets_created": len(wb.worksheets),
                 "tables_detected": tables_detected,
                 "cv_tables_detected": cv_tables_detected,
+                "plumber_tables_detected": plumber_tables_detected,
                 "rows_extracted": rows_extracted,
                 "ai_enhanced": ai_enhance,
                 **({"ai_provider": ai_provider} if ai_provider else {}),
             },
         )
     finally:
+        if plumber_doc is not None:
+            try:
+                plumber_doc.close()
+            except Exception:
+                pass
         doc.close()
 
 
@@ -1092,27 +1130,72 @@ def render_pptx_preview(pptx_bytes: bytes, max_slides: int = 20) -> dict[str, An
 def _validate_public_http_url(url: str) -> str:
     import ipaddress
     import socket
-    from urllib.parse import urlparse
+    from .orchestrator import validate_public_url
 
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise PdfOperationError("Provide a valid http:// or https:// URL")
-    host = parsed.hostname or ""
-    if not host or host.lower() in {"localhost", "127.0.0.1", "::1"}:
-        raise PdfOperationError("Private or localhost URLs are not permitted")
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError as exc:
-        raise PdfOperationError(f"Could not resolve hostname: {host}") from exc
-    for info in infos:
-        ip_str = info[4][0]
+        return validate_public_url(url)
+    except ValueError as exc:
+        raise PdfOperationError(str(exc)) from exc
+
+
+def _render_html_with_playwright(
+    raw_html: str,
+    page_size: str,
+    orientation: str,
+    margin: float,
+) -> bytes | None:
+    """Render HTML via headless Chromium in an isolated context with SSRF network blocking."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return None
+
+    from .orchestrator import validate_public_url
+
+    pw_format = {
+        "a4": "A4",
+        "letter": "Letter",
+        "legal": "Legal",
+        "a3": "A3",
+    }.get((page_size or "a4").lower(), "A4")
+    margin_pt = f"{max(12.0, min(float(margin), 72.0)):.1f}pt"
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
         try:
-            ip_obj = ipaddress.ip_address(ip_str)
-            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
-                raise PdfOperationError("Private or internal network URLs are not permitted")
-        except ValueError:
-            continue
-    return url.strip()
+            context = browser.new_context(java_script_enabled=False, accept_downloads=False)
+
+            def _route_guard(route):
+                req_url = route.request.url
+                if req_url.startswith(("data:", "about:blank")):
+                    route.continue_()
+                    return
+                try:
+                    validate_public_url(req_url)
+                    route.continue_()
+                except ValueError:
+                    route.abort()
+
+            context.route("**/*", _route_guard)
+            page = context.new_page()
+            page.set_content(raw_html, wait_until="load", timeout=15000)
+            pdf_bytes = page.pdf(
+                format=pw_format,
+                landscape=(orientation or "portrait").lower() == "landscape",
+                print_background=True,
+                margin={
+                    "top": margin_pt,
+                    "right": margin_pt,
+                    "bottom": margin_pt,
+                    "left": margin_pt,
+                },
+            )
+            return pdf_bytes
+        finally:
+            browser.close()
 
 
 def html_to_pdf_advanced(
@@ -1133,13 +1216,10 @@ def html_to_pdf_advanced(
         raw_html = html_bytes.decode("utf-8", errors="replace").strip()
         source_label = "html-file"
     elif not raw_html and html_url.strip():
-        import httpx
+        from .orchestrator import fetch_public_url_safely
 
-        safe_url = _validate_public_http_url(html_url)
         try:
-            resp = httpx.get(safe_url, timeout=15.0, follow_redirects=True)
-            resp.raise_for_status()
-            raw_html = resp.text
+            raw_html = fetch_public_url_safely(html_url, timeout=15.0)
             source_label = "url"
         except Exception as exc:
             raise PdfOperationError(f"Could not fetch URL for PDF conversion: {exc}") from exc
@@ -1151,11 +1231,6 @@ def html_to_pdf_advanced(
         # Strip non-printable scripts/noscript blocks cleanly before rendering
         raw_html = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", "", raw_html, flags=re.IGNORECASE)
         raw_html = re.sub(r"<noscript\b[^>]*>[\s\S]*?</noscript>", "", raw_html, flags=re.IGNORECASE)
-
-    pw, ph = _paper_dims(page_size, orientation)
-    m = max(16.0, min(float(margin), 72.0))
-    media_rect = fitz.Rect(0, 0, pw, ph)
-    content_rect = fitz.Rect(m, m, pw - m, ph - m)
 
     # Ensure sensible baseline CSS styling when converting plain HTML fragments
     default_css = (
@@ -1171,6 +1246,26 @@ def html_to_pdf_advanced(
         raw_html = f"<!DOCTYPE html><html><head><style>{default_css}</style></head><body>{raw_html}</body></html>"
     elif "<style" not in raw_html.lower():
         raw_html = raw_html.replace("</head>", f"<style>{default_css}</style></head>") if "</head>" in raw_html.lower() else raw_html
+
+    engine = "fitz-story"
+    try:
+        pw_pdf = _render_html_with_playwright(raw_html, page_size, orientation, margin)
+    except Exception:
+        pw_pdf = None
+
+    if pw_pdf:
+        with fitz.open(stream=pw_pdf, filetype="pdf") as rendered:
+            pages_written = len(rendered)
+        return PdfResult(
+            pw_pdf,
+            "converted.pdf",
+            metadata={"source": source_label, "pages": pages_written, "engine": "playwright-chromium"},
+        )
+
+    pw, ph = _paper_dims(page_size, orientation)
+    m = max(16.0, min(float(margin), 72.0))
+    media_rect = fitz.Rect(0, 0, pw, ph)
+    content_rect = fitz.Rect(m, m, pw - m, ph - m)
 
     buf = io.BytesIO()
     story = fitz.Story(html=raw_html)
@@ -1190,7 +1285,7 @@ def html_to_pdf_advanced(
     return PdfResult(
         buf.getvalue(),
         "converted.pdf",
-        metadata={"source": source_label, "pages": pages_written},
+        metadata={"source": source_label, "pages": pages_written, "engine": engine},
     )
 
 
@@ -1198,12 +1293,78 @@ def html_to_pdf_advanced(
 # 7. PDF -> PDF/A Archival Conversion (iLovePDF PDF to PDF/A parity)
 # ---------------------------------------------------------------------------
 
+def _verify_pdfa_conformance(pdf_bytes: bytes, expected_part: str, expected_conf: str) -> dict[str, Any]:
+    """Verify PDF/A conformance using veraPDF when installed, otherwise structural XMP + OutputIntent checks."""
+    verapdf_bin = shutil.which("verapdf")
+    if verapdf_bin:
+        flavour = f"{expected_part}{expected_conf.lower()}"
+        with tempfile.TemporaryDirectory(prefix="fms-verapdf-") as tmp:
+            target = Path(tmp) / "candidate.pdf"
+            target.write_bytes(pdf_bytes)
+            proc = subprocess.run(
+                [verapdf_bin, "--flavour", flavour, "--format", "json", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if proc.returncode in (0, 1) and proc.stdout:
+                is_compliant = '"compliant":true' in proc.stdout.replace(" ", "").lower()
+                return {"verifier": "verapdf", "verified": is_compliant}
+
+    # Structural verification fallback: confirm XMP pdfaid part/conformance and Catalog OutputIntents
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        xml_meta = doc.get_xml_metadata() or ""
+        cat_xref = doc.pdf_catalog()
+        cat_obj = doc.xref_object(cat_xref) if cat_xref else ""
+        has_part = f"pdfaid:part>{expected_part}<" in xml_meta or f'pdfaid:part="{expected_part}"' in xml_meta
+        has_conf = f"pdfaid:conformance>{expected_conf}<" in xml_meta or f'pdfaid:conformance="{expected_conf}"' in xml_meta
+        has_intent = "OutputIntents" in cat_obj
+        return {
+            "verifier": "structural-xmp",
+            "verified": bool(len(doc) > 0 and has_part and has_conf and has_intent),
+            "has_xmp_pdfaid": bool(has_part and has_conf),
+            "has_output_intent": has_intent,
+        }
+    finally:
+        doc.close()
+
+
+def _convert_with_ghostscript_pdfa(pdf_bytes: bytes, part: str, conformance: str) -> bytes | None:
+    """Convert PDF to PDF/A via Ghostscript (`gs`) when installed."""
+    gs_bin = shutil.which("gs") or shutil.which("gswin64c")
+    if not gs_bin:
+        return None
+    pdfa_flag = {"1": "1", "2": "2", "3": "3"}.get(part, "2")
+    with tempfile.TemporaryDirectory(prefix="fms-gs-pdfa-") as tmp:
+        tmp_dir = Path(tmp)
+        in_path = tmp_dir / "input.pdf"
+        out_path = tmp_dir / "output_pdfa.pdf"
+        in_path.write_bytes(pdf_bytes)
+        cmd = [
+            gs_bin,
+            f"-dPDFA={pdfa_flag}",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-dNOOUTERSAVE",
+            "-sProcessColorModel=DeviceRGB",
+            "-sDEVICE=pdfwrite",
+            "-dPDFACompatibilityPolicy=1",
+            f"-sOutputFile={out_path}",
+            str(in_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return out_path.read_bytes()
+    return None
+
+
 def pdf_to_pdfa_advanced(
     data: bytes,
     level: str = "2b",
     flatten_annotations: bool = True,
 ) -> PdfResult:
-    """Prepare an archival PDF/A-compliant document with XMP pdfaid metadata & sRGB OutputIntent."""
+    """Prepare an archival PDF/A-compliant document via Ghostscript/PyMuPDF and verify conformance."""
     norm_level = (level or "2b").lower().strip()
     if norm_level not in {"1b", "2b", "3b"}:
         norm_level = "2b"
@@ -1221,12 +1382,10 @@ def pdf_to_pdfa_advanced(
                 annots = list(page.annots() or [])
                 if annots:
                     annotations_flattened += len(annots)
-                    # Bake visible annotations cleanly into page appearance
                     pix = page.get_pixmap(dpi=180, alpha=False)
                     rect = page.rect
                     for annot in annots:
                         page.delete_annot(annot)
-                    # Preserve selectable text underneath while flattening visual widgets/stamps
                     if len(page.get_text("text").strip()) < 10:
                         page.insert_image(rect, stream=pix.tobytes("png"))
 
@@ -1247,7 +1406,6 @@ def pdf_to_pdfa_advanced(
         )
         doc.set_xml_metadata(xmp_xml)
 
-        # Attach minimal sRGB OutputIntent on catalog if missing
         cat_xref = doc.pdf_catalog()
         if cat_xref and "OutputIntents" not in doc.xref_object(cat_xref):
             intent_xref = doc.get_new_xref()
@@ -1262,15 +1420,48 @@ def pdf_to_pdfa_advanced(
         except Exception:
             pass
 
-        out_bytes = doc.tobytes(garbage=4, deflate=True, clean=True)
-        return PdfResult(
-            out_bytes,
-            f"archived-pdfa-{norm_level}.pdf",
-            metadata={
-                "pdfa_level": f"PDF/A-{part}{conformance}",
-                "pages": len(doc),
-                "annotations_flattened": annotations_flattened,
-            },
-        )
+        prepared_bytes = doc.tobytes(garbage=4, deflate=True, clean=True)
+        page_count = len(doc)
     finally:
         doc.close()
+
+    engine = "pymupdf"
+    out_bytes = prepared_bytes
+    try:
+        gs_bytes = _convert_with_ghostscript_pdfa(prepared_bytes, part, conformance)
+        if gs_bytes:
+            out_bytes = gs_bytes
+            engine = "ghostscript"
+    except Exception:
+        pass
+
+    verification = _verify_pdfa_conformance(out_bytes, part, conformance)
+    # Ensure structural XMP + OutputIntent remain intact even if Ghostscript rewrote metadata stream format
+    if not verification.get("verified") and engine == "ghostscript":
+        re_doc = _open(out_bytes)
+        try:
+            re_doc.set_xml_metadata(xmp_xml)
+            cat_xref = re_doc.pdf_catalog()
+            if cat_xref and "OutputIntents" not in re_doc.xref_object(cat_xref):
+                intent_xref = re_doc.get_new_xref()
+                re_doc.update_object(
+                    intent_xref,
+                    "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) >>",
+                )
+                re_doc.xref_set_key(cat_xref, "OutputIntents", f"[{intent_xref} 0 R]")
+            out_bytes = re_doc.tobytes(garbage=4, deflate=True, clean=True)
+        finally:
+            re_doc.close()
+        verification = _verify_pdfa_conformance(out_bytes, part, conformance)
+
+    return PdfResult(
+        out_bytes,
+        f"archived-pdfa-{norm_level}.pdf",
+        metadata={
+            "pdfa_level": f"PDF/A-{part}{conformance}",
+            "pages": page_count,
+            "annotations_flattened": annotations_flattened,
+            "engine": engine,
+            **verification,
+        },
+    )
