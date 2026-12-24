@@ -1,3 +1,5 @@
+setuptools>=69,<81
+wheel
 fastapi>=0.115,<1
 uvicorn[standard]>=0.32,<1
 python-multipart>=0.0.18,<1
@@ -8,6 +10,9 @@ python-docx>=1.1,<2
 openpyxl>=3.1,<4
 python-pptx>=1.0,<2
 Pillow>=10,<13
+cryptography>=43,<55
+opencv-python-headless>=4.10,<6
+numpy>=1.26,<3
 PyJWT[crypto]>=2.9,<3
 langgraph>=0.2,<1
 langchain-core>=0.3,<1
@@ -19,7 +24,7 @@ gTTS>=2.5,<3
 deep-translator>=1.11,<2
 pytest>=8.0,<9
 pytest-asyncio>=0.24,<1
-# OCR (PaddleOCR) and optional S3 adapter:
-paddleocr>=2.8,<3
-paddlepaddle>=2.6,<3
+# OCR (Tesseract + OCRmyPDF) and optional S3 adapter:
+ocrmypdf>=16,<18
+pytesseract>=0.3.13,<1
 # boto3>=1.35,<2

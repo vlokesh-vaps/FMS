@@ -128,3 +128,79 @@ def test_png_and_inspect_api_endpoints():
     job_id = job_res.json()["id"]
     status = client.get(f"/api/v1/jobs/{job_id}").json()
     assert status["original_bytes"] == len(data)
+
+
+def test_pdf_to_docx_bakes_annotated_raster_diagram():
+    import io
+    from PIL import Image
+    from app.pdf_to_docx_advanced import _detect_diagram_regions, convert_pdf_to_docx_advanced
+
+    img = Image.new("RGB", (180, 120), (220, 240, 255))
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="PNG")
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_image(fitz.Rect(180, 220, 360, 340), stream=img_buf.getvalue())
+    page.insert_text((130, 260), "Chloroplast")
+    page.insert_text((140, 420), "This full body prose sentence explains photosynthesis across the leaf cross-section.")
+    pdf_bytes = doc.tobytes()
+
+    regions = _detect_diagram_regions(doc[0])
+    doc.close()
+    assert len(regions) == 1
+    rect, labels = regions[0]
+    assert rect.x0 < 175 and len(labels) == 1
+
+    res, stats = convert_pdf_to_docx_advanced(pdf_bytes, ai_enhance=False)
+    assert stats.diagrams_preserved >= 1
+    assert res.filename == "converted.docx"
+
+
+def test_pdf_to_docx_repairs_table_gridcol_and_inline_spacing():
+    import io
+    from PIL import Image
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+    from app.pdf_to_docx_advanced import ConversionStats, _postprocess_docx
+
+    img = Image.new("RGB", (120, 80), (255, 200, 220))
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="PNG")
+
+    doc = Document()
+    tbl = doc.add_table(rows=1, cols=2)
+    cols = tbl._tbl.tblGrid.findall(qn("w:gridCol"))
+    cols[0].set(qn("w:w"), "5060")
+    cols[1].set(qn("w:w"), "5060")
+    for idx, target_w in enumerate(("1500", "6000")):
+        tc_pr = tbl.rows[0].cells[idx]._tc.get_or_add_tcPr()
+        tc_w = tc_pr.find(qn("w:tcW"))
+        if tc_w is None:
+            tc_w = OxmlElement("w:tcW")
+            tc_pr.append(tc_w)
+        tc_w.set(qn("w:type"), "dxa")
+        tc_w.set(qn("w:w"), target_w)
+
+    p = doc.add_paragraph()
+    p.add_run().add_picture(io.BytesIO(img_buf.getvalue()), width=Inches(1.5))
+    p_pr = p._p.get_or_add_pPr()
+    sp = OxmlElement("w:spacing")
+    sp.set(qn("w:line"), "200")
+    sp.set(qn("w:lineRule"), "exact")
+    p_pr.append(sp)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    stats = ConversionStats()
+    repaired_bytes = _postprocess_docx(buf.getvalue(), script_hints=[], stats=stats, ai_enhance=False)
+
+    repaired = Document(io.BytesIO(repaired_bytes))
+    repaired_cols = [c.get(qn("w:w")) for c in repaired.tables[0]._tbl.tblGrid.findall(qn("w:gridCol"))]
+    assert repaired_cols == ["1500", "6000"]
+    inl_p = next(par for par in repaired.paragraphs if par._p.xpath(".//wp:inline"))
+    inl_sp = inl_p._p.find(qn("w:pPr")).find(qn("w:spacing"))
+    assert inl_sp.get(qn("w:lineRule")) == "auto"
+    assert int(inl_sp.get(qn("w:line"))) >= 240

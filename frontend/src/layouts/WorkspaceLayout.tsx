@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowLeft, FileText, Lock, Moon, RotateCcw, Sparkles, Sun } from "lucide-react";
+import { ArrowLeft, FileText, Moon, RotateCcw, Sparkles, Sun } from "lucide-react";
 import type { ThemeMode } from "../types/ai";
 
 export type WorkspaceSection = "ai" | "pdf" | "monitor";
@@ -91,17 +91,6 @@ export const WorkspaceLayout: React.FC<WorkspaceLayoutProps> = ({
                     }`}
                   >
                     <Sparkles className="h-3.5 w-3.5" /> AI Intelligence
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSectionChange("monitor")}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                      section === "monitor"
-                        ? "bg-[#0463c2] text-white shadow-sm ring-1 ring-[#ff9800]/80"
-                        : "text-[#d6e5f5] hover:bg-[#205081] hover:text-white"
-                    }`}
-                  >
-                    <Lock className="h-3.5 w-3.5" /> Monitor
                   </button>
                 </div>
               )}

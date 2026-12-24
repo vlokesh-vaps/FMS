@@ -5,6 +5,7 @@ import json
 import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -35,7 +36,22 @@ class JobStore:
         self.storage = storage
         self.settings = settings
         self.jobs: dict[str, Job] = {}
+        self.jobs_dir: Path = Path(settings.data_dir) / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = asyncio.Lock()
+
+    def _job_path(self, job_id: str) -> Path:
+        safe_id = "".join(ch for ch in job_id if ch.isalnum() or ch in ("-", "_"))
+        return self.jobs_dir / f"{safe_id}.json"
+
+    def _save(self, job: Job) -> None:
+        try:
+            path = self._job_path(job.id)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(job)), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
 
     async def create(self, tool: str, original_bytes: int = 0) -> Job:
         job = Job(
@@ -46,16 +62,36 @@ class JobStore:
         )
         async with self._lock:
             self.jobs[job.id] = job
+            self._save(job)
         return job
 
     def get(self, job_id: str) -> Job | None:
-        return self.jobs.get(job_id)
+        job = self.jobs.get(job_id)
+        if job is not None:
+            return job
+        path = self._job_path(job_id)
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                job = Job(**data)
+                self.jobs[job.id] = job
+                return job
+            except Exception:
+                return None
+        return None
+
+    def delete(self, job_id: str) -> None:
+        self.jobs.pop(job_id, None)
+        path = self._job_path(job_id)
+        if path.exists():
+            path.unlink(missing_ok=True)
 
     async def run(self, job: Job, operation, payload: Any) -> None:
         import time
 
         job.status = "processing"
         job.progress = 10
+        self._save(job)
         started = time.perf_counter()
         monitor = get_monitor(self.settings)
         try:
@@ -73,6 +109,7 @@ class JobStore:
                     job.metadata.update(item.metadata)
             job.progress = 100
             job.status = "completed"
+            self._save(job)
             monitor.record(
                 "pdf_tool",
                 job.tool,
@@ -86,6 +123,7 @@ class JobStore:
         except (PdfOperationError, ValueError) as exc:
             job.status = "failed"
             job.error = str(exc)
+            self._save(job)
             monitor.record(
                 "pdf_tool",
                 job.tool,
@@ -98,6 +136,7 @@ class JobStore:
         except Exception as exc:
             job.status = "failed"
             job.error = "The document could not be processed"
+            self._save(job)
             monitor.record(
                 "pdf_tool",
                 job.tool,
@@ -123,8 +162,20 @@ class JobStore:
             if job.expires_at and datetime.fromisoformat(job.expires_at) <= now:
                 for key in job.result_keys:
                     self.storage.delete(key)
-                del self.jobs[job_id]
+                self.delete(job_id)
                 removed += 1
+        for path in self.jobs_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                exp = data.get("expires_at")
+                if exp and datetime.fromisoformat(exp) <= now:
+                    for key in data.get("result_keys", []):
+                        self.storage.delete(key)
+                    path.unlink(missing_ok=True)
+                    self.jobs.pop(data.get("id", ""), None)
+                    removed += 1
+            except Exception:
+                continue
         return removed
 
 

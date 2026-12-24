@@ -22,8 +22,14 @@ const ALL_FEATURE_IDS: FeatureId[] = AI_FEATURES.map((f) => f.id);
 export const App: React.FC = () => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const isEmbedded = typeof window !== "undefined" && window.parent !== window;
-  const initialSection: WorkspaceSection =
-    isEmbedded || (typeof window !== "undefined" && window.location.pathname.startsWith("/ai")) ? "ai" : "pdf";
+  const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
+  const initialSection: WorkspaceSection = isEmbedded
+    ? "ai"
+    : pathname.startsWith("/monitor")
+    ? "monitor"
+    : pathname.startsWith("/ai")
+    ? "ai"
+    : "pdf";
 
   const [section, setSection] = useState<WorkspaceSection>(initialSection);
   const [activeFeature, setActiveFeature] = useState<FeatureId | null>(null);
@@ -94,6 +100,10 @@ export const App: React.FC = () => {
         onSectionChange={(s) => {
           setSection(s);
           setActiveFeature(null);
+          if (!isEmbedded && typeof window !== "undefined") {
+            const nextPath = s === "monitor" ? "/monitor" : s === "ai" ? "/ai" : "/";
+            window.history.replaceState(null, "", nextPath);
+          }
         }}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}

@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     monitor_signing_secret: str = "paperforge-monitor-secret-change-in-prod"
     log_max_bytes: int = 5 * 1024 * 1024
     log_backup_count: int = 5
+    libreoffice_path: str = ""
+    ocr_engine: str = "auto"
     max_upload_bytes: int = 100 * 1024 * 1024
     job_retention_hours: int = 24
     cors_origins: str = "http://localhost:8010,https://fmsstagging.vapstech.com:5008"

@@ -115,7 +115,7 @@ class _ScriptHint:
 def _is_chrome_drawing(rect: fitz.Rect, page_rect: fitz.Rect) -> bool:
     """Return True if a drawing is likely a page header/footer/margin rule."""
     pw, ph = page_rect.width, page_rect.height
-    if rect.is_empty or rect.width <= 0.2 and rect.height <= 0.2:
+    if rect.is_empty or (rect.width <= 0.2 and rect.height <= 0.2):
         return True
     # Full-width horizontal divider or header/footer strip
     if rect.width > pw * 0.55 and rect.height < 28 and (rect.y0 < ph * 0.11 or rect.y1 > ph * 0.90):
@@ -127,6 +127,56 @@ def _is_chrome_drawing(rect: fitz.Rect, page_rect: fitz.Rect) -> bool:
     if rect.width > pw * 0.85 and rect.height > ph * 0.85:
         return True
     return False
+
+
+def _detect_chrome_divider_x(page: fitz.Page) -> tuple[float | None, float | None]:
+    """Find left/right vertical margin rules (e.g. textbook sidebar dividers)."""
+    pw, ph = page.rect.width, page.rect.height
+    left_x: float | None = None
+    right_x: float | None = None
+    for d in page.get_drawings():
+        r = fitz.Rect(d["rect"])
+        if r.height > ph * 0.45 and r.width < 18:
+            cx = (r.x0 + r.x1) * 0.5
+            if cx < pw * 0.32:
+                left_x = max(left_x, r.x1) if left_x is not None else r.x1
+            elif cx > pw * 0.68:
+                right_x = min(right_x, r.x0) if right_x is not None else r.x0
+    return left_x, right_x
+
+
+def _cluster_rects(rects: list[fitz.Rect], gap_x: float, gap_y: float) -> list[fitz.Rect]:
+    """Merge bounding rectangles that overlap within `(gap_x, gap_y)`."""
+    n = len(rects)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        ri = fitz.Rect(rects[i].x0 - gap_x, rects[i].y0 - gap_y, rects[i].x1 + gap_x, rects[i].y1 + gap_y)
+        for j in range(i + 1, n):
+            if ri.intersects(rects[j]):
+                union(i, j)
+
+    groups: dict[int, fitz.Rect] = {}
+    for i in range(n):
+        root = find(i)
+        if root in groups:
+            groups[root] |= rects[i]
+        else:
+            groups[root] = fitz.Rect(rects[i])
+    return list(groups.values())
 
 
 def _has_non_iso_items(drawing: dict[str, Any]) -> bool:
@@ -214,22 +264,31 @@ def _is_prose_or_table_container(
     """Return True if a drawing cluster is a prose callout box or text table, not a diagram.
 
     We want to keep tables (e.g. Table 11.1) and shaded prose callout boxes editable
-    in Word while baking actual vector illustrations, charts, graphs, and flowcharts.
+    in Word while baking actual vector illustrations, charts, graphs, badges, and flowcharts.
     """
     has_non_iso = any(_has_non_iso_items(d) for d in cluster_drawings)
+    inner_spans = [s for s in spans if cluster_rect.intersects(s["bbox"])]
+
+    # Small square/badge containing 1 short token (e.g. chapter badge "11") should stay intact
+    if 20 <= cluster_rect.width <= 60 and 20 <= cluster_rect.height <= 60 and len(inner_spans) <= 2:
+        total_chars = sum(len(s["text"].strip()) for s in inner_spans)
+        if total_chars <= 4:
+            return False
 
     # Small icon or medium graphic with curves/diagonals is a figure/icon, not a table.
     if has_non_iso and (cluster_rect.width < page_rect.width * 0.92):
         # Check if it's just a rounded border box around long prose paragraphs
-        inner_spans = [s for s in spans if cluster_rect.intersects(s["bbox"])]
         long_lines = sum(1 for s in inner_spans if len(s["text"].strip()) > 52)
         if long_lines >= 3 and len(cluster_drawings) <= 4:
+            return True
+        # Large container whose interior has long table-like cell sentences
+        avg_len = sum(len(s["text"].strip()) for s in inner_spans) / max(1, len(inner_spans))
+        if cluster_rect.width > page_rect.width * 0.55 and cluster_rect.height > 150 and avg_len > 36 and len(cluster_drawings) < 8:
             return True
         return False
 
     # Purely iso-oriented drawings: treat as table/callout unless it looks like a
     # dense multi-node flowchart / axis graph with short labels only.
-    inner_spans = [s for s in spans if cluster_rect.intersects(s["bbox"])]
     if not inner_spans:
         return len(cluster_drawings) < 3
 
@@ -251,107 +310,172 @@ def _is_prose_or_table_container(
 
 
 def _detect_diagram_regions(page: fitz.Page) -> list[tuple[fitz.Rect, list[fitz.Rect]]]:
-    """Find composite diagram bounding boxes and the label rects they absorb.
+    """Find composite diagram bounding boxes (vector, raster, or hybrid) and their labels.
 
-    Returns a list of `(diagram_rect, label_rects_to_erase)` sorted top-to-bottom.
+    Returns a list of ``(diagram_rect, label_rects_to_erase)`` sorted top-to-bottom.
     """
     page_rect = page.rect
+    pw, ph = page_rect.width, page_rect.height
+    left_div_x, right_div_x = _detect_chrome_divider_x(page)
+    spans = _collect_text_spans(page)
+
+    # 1. Cluster raster images (also merges scanline-strip icons like 1px-tall slices)
+    raw_img_rects: list[fitz.Rect] = []
+    for img in page.get_images(full=True):
+        try:
+            for r in page.get_image_rects(img):
+                if r.is_empty or (r.width < 2 and r.height < 2):
+                    continue
+                if r.width > pw * 0.88 and r.height > ph * 0.88:
+                    continue
+                raw_img_rects.append(r)
+        except Exception:
+            continue
+    img_clusters = [r for r in _cluster_rects(raw_img_rects, gap_x=6.0, gap_y=4.0) if r.width >= 14 and r.height >= 14]
+
+    # 2. Cluster non-chrome vector drawings
     drawings = [
         d for d in page.get_drawings()
         if not _is_chrome_drawing(fitz.Rect(d["rect"]), page_rect)
     ]
-    if not drawings:
-        return []
+    vec_rects = [fitz.Rect(d["rect"]) for d in drawings]
+    vec_groups: dict[int, list[int]] = {}
+    if drawings:
+        n = len(drawings)
+        parent = list(range(n))
 
-    spans = _collect_text_spans(page)
-    n = len(drawings)
-    rects = [fitz.Rect(d["rect"]) for d in drawings]
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
 
-    # Union-Find clustering for nearby vector drawings
-    parent = list(range(n))
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
 
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
+        for i in range(n):
+            ri = fitz.Rect(vec_rects[i].x0 - 18.0, vec_rects[i].y0 - 14.0, vec_rects[i].x1 + 18.0, vec_rects[i].y1 + 14.0)
+            for j in range(i + 1, n):
+                if ri.intersects(vec_rects[j]):
+                    union(i, j)
+        for i in range(n):
+            vec_groups.setdefault(find(i), []).append(i)
 
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    gap_x, gap_y = 18.0, 14.0
-    for i in range(n):
-        ri = fitz.Rect(rects[i].x0 - gap_x, rects[i].y0 - gap_y, rects[i].x1 + gap_x, rects[i].y1 + gap_y)
-        for j in range(i + 1, n):
-            if ri.intersects(rects[j]):
-                union(i, j)
-
-    groups: dict[int, list[int]] = {}
-    for i in range(n):
-        groups.setdefault(find(i), []).append(i)
-
-    # Also collect raster image bboxes so hybrid vector+raster figures merge cleanly
-    img_rects: list[fitz.Rect] = []
-    for img in page.get_images(full=True):
-        try:
-            for r in page.get_image_rects(img):
-                if r.width > 8 and r.height > 8:
-                    img_rects.append(r)
-        except Exception:
-            continue
-
-    diagram_regions: list[tuple[fitz.Rect, list[fitz.Rect]]] = []
-    for idxs in groups.values():
+    # Candidate core graphic regions from BOTH vectors and rasters
+    candidate_cores: list[fitz.Rect] = []
+    for idxs in vec_groups.values():
         cluster_drawings = [drawings[i] for i in idxs]
-        union_rect = fitz.Rect(rects[idxs[0]])
+        union_rect = fitz.Rect(vec_rects[idxs[0]])
         for i in idxs[1:]:
-            union_rect |= rects[i]
-
+            union_rect |= vec_rects[i]
         if union_rect.width < 16 or union_rect.height < 16:
             continue
         if _is_prose_or_table_container(union_rect, cluster_drawings, spans, page_rect):
             continue
+        candidate_cores.append(union_rect)
 
-        # Merge nearby raster images that belong to this illustration
-        for ir in img_rects:
-            expanded = fitz.Rect(union_rect.x0 - 12, union_rect.y0 - 12, union_rect.x1 + 12, union_rect.y1 + 12)
-            if expanded.intersects(ir):
-                union_rect |= ir
+    for ir in img_clusters:
+        candidate_cores.append(ir)
 
-        # Absorb short floating diagram labels that overlap or sit directly adjacent,
-        # while preserving figure captions ("Fig. 11.x ...") and prose paragraphs.
-        absorbed_labels: list[fitz.Rect] = []
-        expand_for_labels = fitz.Rect(
-            max(0.0, union_rect.x0 - 18),
-            max(0.0, union_rect.y0 - 14),
-            min(page_rect.width, union_rect.x1 + 18),
-            min(page_rect.height, union_rect.y1 + 14),
+    if not candidate_cores:
+        return []
+
+    # Merge overlapping or closely adjacent vector + raster cores into composite figure cores
+    core_regions = _cluster_rects(candidate_cores, gap_x=14.0, gap_y=12.0)
+
+    # Pre-compute full-width body prose lines so label absorption never swallows body text
+    prose_y_bounds = [
+        sp["bbox"] for sp in spans
+        if len(sp["text"].strip()) > 46 and not re.match(r"^(?:Fig\.?|Figure)\s*\d+", sp["text"].strip(), re.IGNORECASE)
+    ]
+
+    diagram_regions: list[tuple[fitz.Rect, list[fitz.Rect]]] = []
+    for core_rect in core_regions:
+        is_substantial_figure = core_rect.width >= 75 and core_rect.height >= 60
+        is_sidebar = (left_div_x is not None and core_rect.x1 <= left_div_x + 4) or (
+            right_div_x is not None and core_rect.x0 >= right_div_x - 4
         )
+
+        # Determine safe label-absorption zone around core_rect
+        if is_substantial_figure and not is_sidebar:
+            pad_x, pad_y_top, pad_y_bot = 75.0, 30.0, 36.0
+        elif is_sidebar:
+            pad_x, pad_y_top, pad_y_bot = 36.0, 8.0, 22.0
+        else:
+            pad_x, pad_y_top, pad_y_bot = 14.0, 10.0, 10.0
+
+        zone_x0 = max(0.0, core_rect.x0 - pad_x)
+        zone_x1 = min(pw, core_rect.x1 + pad_x)
+        if is_sidebar:
+            if left_div_x is not None and core_rect.x1 <= left_div_x + 4:
+                zone_x1 = min(zone_x1, left_div_x - 1.5)
+            if right_div_x is not None and core_rect.x0 >= right_div_x - 4:
+                zone_x0 = max(zone_x0, right_div_x + 1.5)
+        else:
+            if left_div_x is not None and core_rect.x0 >= left_div_x - 4:
+                zone_x0 = max(zone_x0, left_div_x + 2.0)
+            if right_div_x is not None and core_rect.x1 <= right_div_x + 4:
+                zone_x1 = min(zone_x1, right_div_x - 2.0)
+
+        zone_y0 = max(0.0, core_rect.y0 - pad_y_top)
+        zone_y1 = min(ph, core_rect.y1 + pad_y_bot)
+
+        # Clamp vertical label zone at nearby prose lines or Fig. caption
+        for pb in prose_y_bounds:
+            if pb.x1 > zone_x0 and pb.x0 < zone_x1:
+                if pb.y1 <= core_rect.y0 + 2 and pb.y1 > zone_y0:
+                    zone_y0 = pb.y1 + 1.0
+                elif pb.y0 >= core_rect.y1 - 2 and pb.y0 < zone_y1:
+                    zone_y1 = pb.y0 - 1.0
+
         for sp in spans:
             txt = sp["text"].strip()
             if re.match(r"^(?:Fig\.?|Figure|Table)\s*\d+", txt, re.IGNORECASE):
+                sb = sp["bbox"]
+                if sb.y0 >= core_rect.y1 - 4 and sb.y0 < zone_y1 + 20:
+                    zone_y1 = min(zone_y1, sb.y0 - 1.0)
+
+        expand_for_labels = fitz.Rect(zone_x0, zone_y0, max(zone_x0 + 1.0, zone_x1), max(zone_y0 + 1.0, zone_y1))
+        union_rect = fitz.Rect(core_rect)
+        absorbed_labels: list[fitz.Rect] = []
+
+        for sp in spans:
+            txt = sp["text"].strip()
+            if not txt:
+                continue
+            if re.match(r"^(?:Fig\.?|Figure|Table)\s*\d+", txt, re.IGNORECASE):
                 continue
             sp_rect = sp["bbox"]
+            # Stay clear of sidebar/running headers
+            if sp_rect.y0 < ph * 0.085 or sp_rect.y1 > ph * 0.92:
+                continue
+            if is_sidebar and sp_rect.x0 > (left_div_x or pw) and sp_rect.x1 < (right_div_x or 0):
+                continue
             if not expand_for_labels.intersects(sp_rect):
                 continue
-            # Do not swallow multi-line body prose paragraphs that sit outside the core
+
             is_inside = union_rect.contains(sp_rect) or (
-                (union_rect & sp_rect).get_area() > sp_rect.get_area() * 0.35
+                (union_rect & sp_rect).get_area() > sp_rect.get_area() * 0.25
             )
-            if is_inside or len(txt) <= 36:
+            # Only absorb short annotation labels (never prose paragraphs or dotted answer blanks)
+            if txt.count(".") >= 6:
+                continue
+            is_short_label = len(txt) <= 44 and sp["size"] <= 11.2
+            is_badge_text = not is_substantial_figure and len(txt) <= 6 and is_inside
+            is_sidebar_caption = is_sidebar and txt.lower() in ("note", "notes", "n", "s")
+            if is_inside or is_sidebar_caption or (is_substantial_figure and not is_sidebar and is_short_label) or is_badge_text:
                 absorbed_labels.append(sp_rect)
                 union_rect |= sp_rect
 
-        # Small padding around the final composite figure bbox
         final_rect = fitz.Rect(
             max(0.0, union_rect.x0 - 3.0),
             max(0.0, union_rect.y0 - 3.0),
-            min(page_rect.width, union_rect.x1 + 3.0),
-            min(page_rect.height, union_rect.y1 + 3.0),
+            min(pw, union_rect.x1 + 3.0),
+            min(ph, union_rect.y1 + 3.0),
         )
-        if final_rect.width >= 20 and final_rect.height >= 20:
+        if final_rect.width >= 16 and final_rect.height >= 16:
             diagram_regions.append((final_rect, absorbed_labels))
 
     # Merge any overlapping diagram regions produced after label expansion
@@ -515,15 +639,28 @@ def _repair_paragraph_xml(paragraph: Any, compact_layout: bool) -> None:
     if p_pr is None:
         return
 
+    has_inline_img = bool(paragraph._p.xpath(".//wp:inline"))
     spacing = p_pr.find(qn("w:spacing"))
     if spacing is not None:
-        if spacing.get(qn("w:lineRule")) == "exact":
-            spacing.set(qn("w:lineRule"), "atLeast")
-        if compact_layout:
-            for attr in ("w:before", "w:after"):
-                val = spacing.get(qn(attr))
-                if val and val.isdigit() and int(val) > 240:
-                    spacing.set(qn(attr), str(min(int(val), 180)))
+        if has_inline_img:
+            # Never let exact or tight (<240) line spacing clip an inline image in Word/Writer
+            spacing.set(qn("w:lineRule"), "auto")
+            lval = spacing.get(qn("w:line"))
+            if not lval or (lval.isdigit() and int(lval) < 240):
+                spacing.set(qn("w:line"), "240")
+        else:
+            if spacing.get(qn("w:lineRule")) == "exact":
+                spacing.set(qn("w:lineRule"), "atLeast")
+            if compact_layout:
+                for attr in ("w:before", "w:after"):
+                    val = spacing.get(qn(attr))
+                    if val and val.isdigit():
+                        ival = int(val)
+                        if ival > 30:
+                            spacing.set(qn(attr), str(min(120, int(ival * 0.72))))
+                lval = spacing.get(qn("w:line"))
+                if lval and lval.isdigit() and int(lval) > 200 and spacing.get(qn("w:lineRule")) in (None, "atLeast", "auto"):
+                    spacing.set(qn("w:line"), str(max(195, int(int(lval) * 0.90))))
 
     ind = p_pr.find(qn("w:ind"))
     if ind is not None:
@@ -542,11 +679,37 @@ def _repair_table_xml(table: Any, max_content_width_dxa: int, stats: ConversionS
             if w_val and w_val.isdigit() and int(w_val) > max_content_width_dxa:
                 tbl_w.set(qn("w:w"), str(max_content_width_dxa))
 
-    # Scale grid columns proportionally if they exceed page printable width
+    # Sync gridCol widths from actual cell tcW widths when pdf2docx emitted dummy equal splits
     tbl_grid = table._tbl.find(qn("w:tblGrid"))
     scale_ratio = 1.0
     if tbl_grid is not None:
         cols = tbl_grid.findall(qn("w:gridCol"))
+        ncols = len(cols)
+        if ncols > 0 and table.rows:
+            inferred_widths: list[int] = [0] * ncols
+            for row in table.rows:
+                tcs = row._tr.findall(qn("w:tc"))
+                g_idx = 0
+                for tc in tcs:
+                    tc_pr = tc.find(qn("w:tcPr"))
+                    g_span = 1
+                    cw = 0
+                    if tc_pr is not None:
+                        span_el = tc_pr.find(qn("w:gridSpan"))
+                        if span_el is not None and (span_el.get(qn("w:val")) or "").isdigit():
+                            g_span = max(1, int(span_el.get(qn("w:val"))))
+                        tc_w = tc_pr.find(qn("w:tcW"))
+                        if tc_w is not None and tc_w.get(qn("w:type")) == "dxa":
+                            w_str = tc_w.get(qn("w:w"), "0") or "0"
+                            if w_str.isdigit():
+                                cw = int(w_str)
+                    if g_span == 1 and g_idx < ncols and cw > 0:
+                        inferred_widths[g_idx] = max(inferred_widths[g_idx], cw)
+                    g_idx += g_span
+            if all(w > 0 for w in inferred_widths):
+                for col, iw in zip(cols, inferred_widths):
+                    col.set(qn("w:w"), str(iw))
+
         col_widths = [int(c.get(qn("w:w"), "0") or 0) for c in cols]
         total_w = sum(col_widths)
         if total_w > max_content_width_dxa and total_w > 0:
@@ -560,10 +723,15 @@ def _repair_table_xml(table: Any, max_content_width_dxa: int, stats: ConversionS
             tr_pr = OxmlElement("w:trPr")
             row._tr.insert(0, tr_pr)
 
-        # Never allow exact row height to chop wrapped cell text
+        # Never allow exact row height to chop wrapped cell text, and trim bloated
+        # multi-inch minimum row heights that force empty overflow pages.
         tr_height = tr_pr.find(qn("w:trHeight"))
-        if tr_height is not None and tr_height.get(qn("w:hRule")) == "exact":
-            tr_height.set(qn("w:hRule"), "atLeast")
+        if tr_height is not None:
+            if tr_height.get(qn("w:hRule")) == "exact":
+                tr_height.set(qn("w:hRule"), "atLeast")
+            h_val = tr_height.get(qn("w:val"), "")
+            if h_val.isdigit() and int(h_val) > 900:
+                tr_height.set(qn("w:val"), str(int(int(h_val) * 0.82)))
 
         if tr_pr.find(qn("w:cantSplit")) is None:
             tr_pr.append(OxmlElement("w:cantSplit"))
@@ -580,6 +748,95 @@ def _repair_table_xml(table: Any, max_content_width_dxa: int, stats: ConversionS
                         tc_w.set(qn("w:w"), str(max(360, int(cw * scale_ratio))))
 
     stats.tables_repaired += 1
+
+
+def _set_anchor_wrap(anchor: Any, mode: str) -> None:
+    """Replace ``wp:wrapNone`` on a DrawingML anchor with TopAndBottom or Square wrap."""
+    for child_tag in ("wp:wrapNone", "wp:wrapSquare", "wp:wrapTight", "wp:wrapThrough", "wp:wrapTopAndBottom"):
+        old = anchor.find(qn(child_tag))
+        if old is not None:
+            anchor.remove(old)
+
+    if mode == "topAndBottom":
+        el = OxmlElement("wp:wrapTopAndBottom")
+        el.set("distT", "57150")
+        el.set("distB", "57150")
+        el.set("distL", "0")
+        el.set("distR", "0")
+    elif mode == "square":
+        el = OxmlElement("wp:wrapSquare")
+        el.set("wrapText", "bothSides")
+        el.set("distT", "38100")
+        el.set("distB", "38100")
+        el.set("distL", "57150")
+        el.set("distR", "57150")
+    else:
+        el = OxmlElement("wp:wrapNone")
+
+    doc_pr = anchor.find(qn("wp:docPr"))
+    if doc_pr is not None:
+        doc_pr.addprevious(el)
+    else:
+        anchor.append(el)
+
+
+def _repair_anchor_images_and_zorder(doc: Document) -> None:
+    """Prevent white-canvas overlays and fix text wrapping around diagram anchors."""
+    from PIL import Image
+
+    part = doc.part
+    body = doc.element.body
+    anchors = body.xpath(".//wp:anchor")
+    if not anchors:
+        return
+
+    white_fixed_rids: set[str] = set()
+    for anchor in anchors:
+        ext = anchor.find(qn("wp:extent"))
+        if ext is None:
+            continue
+        cx = int(ext.get("cx", "0") or 0)
+        cy = int(ext.get("cy", "0") or 0)
+        w_in = cx / 914400.0
+        h_in = cy / 914400.0
+        pos_h = anchor.find(qn("wp:positionH"))
+        off_h = pos_h.find(qn("wp:posOffset")) if pos_h is not None else None
+        px_in = int(off_h.text) / 914400.0 if (off_h is not None and off_h.text and off_h.text.lstrip("-").isdigit()) else 2.0
+
+        blip = anchor.xpath(".//a:blip")
+        rid = blip[0].get(qn("r:embed")) if blip else None
+
+        # Large page-covering anchor: transparentize white canvas & keep behind text
+        if (w_in >= 4.0 and h_in >= 5.0) or h_in >= 7.0:
+            if rid and rid in part.rels and rid not in white_fixed_rids:
+                try:
+                    img_part = part.rels[rid].target_part
+                    im = Image.open(io.BytesIO(img_part.blob)).convert("RGBA")
+                    thumb = im.resize((64, 64))
+                    white_px = sum(1 for r, g, b, _a in thumb.getdata() if r > 240 and g > 240 and b > 240)
+                    if white_px / (64 * 64) >= 0.70:
+                        px = im.getdata()
+                        new_px = [
+                            (255, 255, 255, 0) if (r > 242 and g > 242 and b > 242) else (r, g, b, a)
+                            for (r, g, b, a) in px
+                        ]
+                        im.putdata(new_px)
+                        buf = io.BytesIO()
+                        im.save(buf, format="PNG")
+                        img_part._blob = buf.getvalue()
+                        white_fixed_rids.add(rid)
+                except Exception:
+                    pass
+        else:
+            # Promote non-background diagrams & content icons and give them non-overlapping wrap
+            anchor.set("behindDoc", "0")
+            anchor.set("relativeHeight", "251660288")
+            is_margin_sidebar = (px_in < 1.35 or px_in > 6.5) and w_in < 1.5
+            if not is_margin_sidebar:
+                if w_in >= 1.6 and h_in >= 0.35:
+                    _set_anchor_wrap(anchor, "topAndBottom")
+                elif 0.35 <= w_in < 1.6 and 0.35 <= h_in < 1.5:
+                    _set_anchor_wrap(anchor, "square")
 
 
 def _remove_blank_pages_and_orphan_breaks(doc: Document, stats: ConversionStats) -> None:
@@ -608,10 +865,25 @@ def _remove_blank_pages_and_orphan_breaks(doc: Document, stats: ConversionStats)
                     continue
                 prev_was_page_break = True
             else:
-                # Trailing or consecutive empty spacer paragraph before/after a break
-                if prev_was_page_break:
+                idx = children.index(el)
+                next_has_sect = idx + 1 < len(children) and bool(children[idx + 1].xpath("./w:pPr/w:sectPr"))
+                if prev_was_page_break or next_has_sect:
                     body.remove(el)
+                    stats.blank_pages_removed += 1
                     continue
+        elif has_sect_pr and not text_content and not has_drawing:
+            # Keep section-break paragraph 1pt tall so it never wraps onto an extra blank page
+            p_pr = el.find(qn("w:pPr"))
+            if p_pr is not None:
+                sp = p_pr.find(qn("w:spacing"))
+                if sp is None:
+                    sp = OxmlElement("w:spacing")
+                    p_pr.append(sp)
+                sp.set(qn("w:before"), "0")
+                sp.set(qn("w:after"), "0")
+                sp.set(qn("w:line"), "20")
+                sp.set(qn("w:lineRule"), "exact")
+            prev_was_page_break = True
         else:
             prev_was_page_break = False
 
@@ -632,12 +904,27 @@ def _postprocess_docx(
     ai_enhance: bool = True,
 ) -> bytes:
     """Apply comprehensive XML cleanup and optional AI/ML formatting polish."""
+    from docx.shared import Inches
+
     doc = Document(io.BytesIO(docx_bytes))
 
-    # Compute printable width in dxa (1 inch = 1440 dxa)
+    # Tighten top/bottom margins gently across all sections on compact pages to curb spillover
+    if compact_layout:
+        for s in doc.sections:
+            if s.top_margin and s.top_margin > Inches(0.45):
+                s.top_margin = max(Inches(0.32), int(s.top_margin * 0.75))
+            elif s.top_margin and s.top_margin > Inches(0.10):
+                s.top_margin = max(Inches(0.08), int(s.top_margin * 0.80))
+            if s.bottom_margin and s.bottom_margin > Inches(0.45):
+                s.bottom_margin = max(Inches(0.30), int(s.bottom_margin * 0.75))
+            elif s.bottom_margin and s.bottom_margin > Inches(0.08):
+                s.bottom_margin = max(Inches(0.06), int(s.bottom_margin * 0.75))
+
     sec = doc.sections[0]
     printable_dxa = int((sec.page_width - sec.left_margin - sec.right_margin) / 914400 * 1440)
     printable_dxa = max(6000, printable_dxa)
+
+    _repair_anchor_images_and_zorder(doc)
 
     plain_prose_candidates: list[Any] = []
     for p in doc.paragraphs:
@@ -722,13 +1009,16 @@ def convert_pdf_to_docx_advanced(
             for idx, page in enumerate(source_doc):
                 script_hints.extend(_detect_script_hints(page, idx))
 
-        # Tuned pdf2docx parameters to prevent narrow margin wrap and table distortion
+        # Tuned pdf2docx parameters: keep min_svg_gap tight (2.0) so page chrome
+        # lines don't bridge to tables/figures, and boost connected_border_tolerance
+        # so multi-row tables with tiny stroke gaps stay parsed as real lattice tables.
         conv_settings = {
-            "min_svg_gap_dx": 10.0,
-            "min_svg_gap_dy": 8.0,
+            "min_svg_gap_dx": 2.0,
+            "min_svg_gap_dy": 2.0,
+            "connected_border_tolerance": 1.5,
             "clip_image_res_ratio": 4.0,
-            "page_margin_factor_top": 0.35 if compact_layout else 0.5,
-            "page_margin_factor_bottom": 0.35 if compact_layout else 0.5,
+            "page_margin_factor_top": 0.25 if compact_layout else 0.5,
+            "page_margin_factor_bottom": 0.25 if compact_layout else 0.5,
             "delete_end_line_hyphen": True,
             "list_not_table": True,
             "line_break_free_space_ratio": 0.12,

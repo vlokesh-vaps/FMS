@@ -335,6 +335,54 @@ def pdf_to_pdfa(
     return pdf_to_pdfa_advanced(data, level=level, flatten_annotations=flatten_annotations)
 
 
+def _find_libreoffice() -> str | None:
+    """Locate the LibreOffice (`soffice`) binary across PATH, config, and standard install dirs."""
+    from .config import get_settings
+
+    configured = (get_settings().libreoffice_path or "").strip()
+    if configured and Path(configured).is_file():
+        return configured
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def get_runtime_capabilities() -> dict[str, Any]:
+    """Report live availability of LibreOffice, OCRmyPDF, Tesseract, and pytesseract."""
+    from .ai.services.ocr_service import _find_tesseract
+
+    lo = _find_libreoffice()
+    tesseract = _find_tesseract()
+    try:
+        import ocrmypdf  # noqa: F401
+
+        has_ocrmypdf = True
+    except ImportError:
+        has_ocrmypdf = False
+    try:
+        import pytesseract  # noqa: F401
+
+        has_pytesseract = True
+    except ImportError:
+        has_pytesseract = False
+
+    return {
+        "libreoffice": bool(lo),
+        "libreoffice_path": lo,
+        "tesseract": bool(tesseract),
+        "ocrmypdf": has_ocrmypdf,
+        "pytesseract": has_pytesseract,
+    }
+
+
 def office_to_pdf(
     data: bytes,
     extension: str,
@@ -353,9 +401,10 @@ def office_to_pdf(
         xlsx_to_pdf_advanced,
     )
 
+    ext = extension.lower()
     # Prefer LibreOffice headless when installed for high-fidelity Office -> PDF rendering
     processed_data = data
-    if extension == ".xlsx" and (sheet_names or fit_columns or fit_page or orientation == "landscape"):
+    if ext == ".xlsx" and (sheet_names or fit_columns or fit_page or orientation == "landscape"):
         try:
             from openpyxl import load_workbook
 
@@ -377,27 +426,47 @@ def office_to_pdf(
         except Exception:
             processed_data = data
 
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
-    if soffice and extension in {".docx", ".xlsx", ".pptx"}:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = Path(tmpdir) / f"input{extension}"
+    soffice = _find_libreoffice()
+    lo_supported = {".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".odp"}
+    if soffice and ext in lo_supported:
+        with tempfile.TemporaryDirectory(prefix="paperforge-lo-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            in_path = tmp_path / f"input{ext}"
+            profile_dir = tmp_path / "lo_profile"
+            profile_dir.mkdir(exist_ok=True)
             in_path.write_bytes(processed_data)
             try:
                 proc = subprocess.run(
-                    [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmpdir, str(in_path)],
+                    [
+                        soffice,
+                        "--headless",
+                        "--norestore",
+                        "--invisible",
+                        "--nolockcheck",
+                        f"-env:UserInstallation={profile_dir.as_uri()}",
+                        "--convert-to",
+                        "pdf",
+                        "--outdir",
+                        tmpdir,
+                        str(in_path),
+                    ],
                     capture_output=True,
-                    timeout=60,
+                    timeout=90,
                     check=False,
                 )
-                out_path = Path(tmpdir) / "input.pdf"
+                out_path = tmp_path / "input.pdf"
                 if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-                    return PdfResult(out_path.read_bytes(), "converted.pdf")
+                    return PdfResult(
+                        out_path.read_bytes(),
+                        "converted.pdf",
+                        metadata={"engine": "libreoffice", "format": ext},
+                    )
             except Exception:
                 pass
 
-    if extension == ".docx":
+    if ext == ".docx":
         return docx_to_pdf_advanced(data, page_size=page_size, orientation=orientation, margin=margin, ai_enhance=ai_enhance)
-    if extension == ".xlsx":
+    if ext == ".xlsx":
         return xlsx_to_pdf_advanced(
             data,
             page_size=page_size,
@@ -408,9 +477,9 @@ def office_to_pdf(
             fit_page=fit_page,
             ai_enhance=ai_enhance,
         )
-    if extension == ".pptx":
+    if ext == ".pptx":
         return pptx_to_pdf_advanced(data, slide_ranges=slide_ranges, ai_enhance=ai_enhance)
-    raise PdfOperationError("Unsupported Office format")
+    raise PdfOperationError(f"Format {ext} requires LibreOffice on the worker host (included in Docker).")
 
 
 def protect(data: bytes, password: str) -> PdfResult:
@@ -618,30 +687,73 @@ def repair(data: bytes) -> PdfResult:
         document.close()
 
 
-def ocr_pdf(data: bytes, language: str = "eng") -> PdfResult:
-    """Run OCRmyPDF in an isolated temporary directory when installed.
+def ocr_pdf(data: bytes, language: str = "eng", engine: str = "auto") -> PdfResult:
+    """Make a scanned PDF searchable using Tesseract (OCRmyPDF or pytesseract fallback).
 
-    OCR is intentionally an external worker capability: OCRmyPDF delegates to
-    Tesseract and should be run with CPU/memory/time limits in production.
+    ``engine`` may be ``"auto"``, ``"ocrmypdf"``, or ``"tesseract"``.
     """
+    from .ai.services.ocr_service import _find_tesseract, _get_paddle_ocr, extract_text_with_ocr
+    from .ai_conversion_enhancer import preprocess_image_for_ocr
+    from .config import get_settings
+
+    chosen = (engine or get_settings().ocr_engine or "auto").lower().strip()
+    tesseract_bin = _find_tesseract()
+    has_ocrmypdf = False
     try:
         import ocrmypdf  # noqa: F401
-    except ImportError as exc:
-        raise PdfOperationError("OCR requires OCRmyPDF and the Tesseract binary on the worker host") from exc
-    with tempfile.TemporaryDirectory(prefix="paperforge-ocr-") as directory:
-        source = Path(directory) / "source.pdf"
-        target = Path(directory) / "searchable.pdf"
-        source.write_bytes(data)
-        try:
-            subprocess.run(
-                [sys.executable, "-m", "ocrmypdf", "--force-ocr", "-l", language, str(source), str(target)],
-                check=True,
-                capture_output=True,
-                timeout=300,
-            )
-        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            raise PdfOperationError("OCR could not process this document; check the worker OCR installation") from exc
-        return PdfResult(target.read_bytes(), "searchable.pdf")
+
+        has_ocrmypdf = bool(tesseract_bin)
+    except ImportError:
+        has_ocrmypdf = False
+
+    if chosen in {"auto", "ocrmypdf"} and has_ocrmypdf:
+        with tempfile.TemporaryDirectory(prefix="paperforge-ocr-") as directory:
+            source = Path(directory) / "source.pdf"
+            target = Path(directory) / "searchable.pdf"
+            source.write_bytes(data)
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "ocrmypdf", "--force-ocr", "-l", language, str(source), str(target)],
+                    check=True,
+                    capture_output=True,
+                    timeout=300,
+                )
+                return PdfResult(
+                    target.read_bytes(),
+                    "searchable.pdf",
+                    metadata={"engine": "ocrmypdf", "language": language},
+                )
+            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+                if chosen == "ocrmypdf":
+                    raise PdfOperationError("OCRmyPDF could not process this document; check Tesseract language packs")
+
+    if chosen == "ocrmypdf" and not has_ocrmypdf:
+        raise PdfOperationError("OCRmyPDF + Tesseract is required when engine='ocrmypdf' (included in Docker).")
+
+    if _get_paddle_ocr() is None and not tesseract_bin:
+        raise PdfOperationError(
+            "OCR requires Tesseract + OCRmyPDF on the worker host (all included in Docker)."
+        )
+
+    doc = _open(data)
+    try:
+        pages_ocr = 0
+        for page in doc:
+            if len(page.get_text("text").strip()) >= 25:
+                continue
+            pix = page.get_pixmap(dpi=200, alpha=False)
+            cleaned_png, _ = preprocess_image_for_ocr(pix.tobytes("png"))
+            ocr_txt, _ = extract_text_with_ocr(cleaned_png, language=language)
+            if ocr_txt.strip():
+                page.insert_textbox(page.rect, ocr_txt.strip(), fontsize=10, render_mode=3)
+                pages_ocr += 1
+        return PdfResult(
+            doc.tobytes(garbage=4, deflate=True),
+            "searchable.pdf",
+            metadata={"engine": "tesseract", "ocr_pages": pages_ocr, "language": language},
+        )
+    finally:
+        doc.close()
 
 
 def organize(

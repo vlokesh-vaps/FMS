@@ -27,7 +27,7 @@ from .conversions_advanced import render_pptx_preview, render_xlsx_preview
 from .jobs import JobStore
 from .monitoring import get_monitor
 from .advanced_ops import (
-    compare, edit, html_to_pdf, images_to_pdf, inspect_pdf, office_to_pdf, organize,
+    compare, edit, get_runtime_capabilities, html_to_pdf, images_to_pdf, inspect_pdf, office_to_pdf, organize,
     page_numbers as add_page_numbers, pdf_to_docx, pdf_to_jpg, pdf_to_pdfa, pdf_to_pptx,
     pdf_to_xlsx, preview_edit_page, protect, redact, render_pdf_page, repair, unlock, watermark, ocr_pdf,
 )
@@ -101,6 +101,11 @@ async def health() -> dict[str, str]:
 @app.get("/api/v1/tools")
 async def list_tools() -> list[dict[str, str]]:
     return TOOLS
+
+
+@app.get("/api/v1/capabilities")
+async def runtime_capabilities():
+    return get_runtime_capabilities()
 
 
 async def read_file(file: UploadFile) -> bytes:
@@ -239,6 +244,8 @@ async def create_job(
     opacity: float = Form(1.0),
     margin_x: float = Form(36),
     margin_y: float = Form(24),
+    ocr_language: str = Form("eng"),
+    ocr_engine: str = Form("auto"),
 ):
     batch_convert_tools = {
         "pdf-to-word",
@@ -362,13 +369,14 @@ async def create_job(
             None,
         )
     elif tool in {"word-to-pdf", "excel-to-pdf", "powerpoint-to-pdf"}:
-        extension = {"word-to-pdf": ".docx", "excel-to-pdf": ".xlsx", "powerpoint-to-pdf": ".pptx"}[tool]
+        default_ext = {"word-to-pdf": ".docx", "excel-to-pdf": ".xlsx", "powerpoint-to-pdf": ".pptx"}[tool]
         sheets = [s.strip() for s in sheet_names.split(",") if s.strip()] or None
-        operation, payload = (
-            lambda _: _run_batch(
-                lambda data: office_to_pdf(
+        if len(named_contents) == 1:
+            ext = Path(named_contents[0][0]).suffix.lower() or default_ext
+            operation, payload = (
+                lambda data, ext=ext: office_to_pdf(
                     data,
-                    extension,
+                    ext,
                     page_size=page_size,
                     orientation=orientation,
                     margin=margin,
@@ -377,10 +385,33 @@ async def create_job(
                     fit_page=fit_page,
                     slide_ranges=slide_ranges,
                     ai_enhance=ai_enhance,
-                )
-            ),
-            None,
-        )
+                ),
+                named_contents[0][1],
+            )
+        else:
+            def _run_office_batch(_):
+                from .pdf_ops import PdfResult
+
+                out_list: list[PdfResult] = []
+                for fname, data in named_contents:
+                    ext = Path(fname).suffix.lower() or default_ext
+                    res = office_to_pdf(
+                        data,
+                        ext,
+                        page_size=page_size,
+                        orientation=orientation,
+                        margin=margin,
+                        sheet_names=sheets,
+                        fit_columns=fit_columns,
+                        fit_page=fit_page,
+                        slide_ranges=slide_ranges,
+                        ai_enhance=ai_enhance,
+                    )
+                    stem = Path(fname).stem or "document"
+                    out_list.append(PdfResult(res.content, f"{stem}.pdf", res.media_type, metadata=res.metadata))
+                return out_list
+
+            operation, payload = _run_office_batch, None
     elif tool == "html-to-pdf":
         if named_contents:
             operation, payload = (
@@ -470,7 +501,7 @@ async def create_job(
     elif tool == "repair":
         operation, payload = repair, contents[0]
     elif tool == "ocr":
-        operation, payload = ocr_pdf, contents[0]
+        operation, payload = lambda data: ocr_pdf(data, language=ocr_language, engine=ocr_engine), contents[0]
     elif tool == "extract-text":
         operation = lambda data: _text_result(data)
         payload = contents[0]
@@ -622,7 +653,7 @@ async def delete_job(job_id: str):
         raise HTTPException(404, "Job not found")
     for key in job.result_keys:
         storage.delete(key)
-    del jobs.jobs[job_id]
+    jobs.delete(job_id)
     return Response(status_code=204)
 
 
@@ -689,4 +720,13 @@ async def ai_workspace(full_path: str = ""):
     index_file = AI_STATIC_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(503, "AI Document Intelligence frontend is not built yet. Run `npm run build` in frontend/.")
+    return FileResponse(index_file)
+
+
+@app.get("/monitor")
+@app.get("/monitor/{full_path:path}")
+async def monitor_workspace(full_path: str = ""):
+    index_file = AI_STATIC_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(503, "Frontend is not built yet. Run `npm run build` in frontend/.")
     return FileResponse(index_file)
