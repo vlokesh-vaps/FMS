@@ -525,17 +525,25 @@ def validate_docx_roundtrip(
         src_doc.close()
 
     # 2. Inspect generated DOCX structure, styles, headers, footers, PAGE fields
+    #    Include paragraphs nested inside layout/sidebar tables so sidebar pages report accurately.
     docx_doc = Document(io.BytesIO(docx_bytes))
-    report["paragraph_count"] = len(docx_doc.paragraphs)
-    report["table_count"] = len(docx_doc.tables)
-    style_counts = Counter((p.style.name if p.style else "Normal") for p in docx_doc.paragraphs)
-    report["style_counts"] = dict(style_counts.most_common(8))
-
-    out_text_parts = [p.text for p in docx_doc.paragraphs]
+    all_paras = list(docx_doc.paragraphs)
     for tbl in docx_doc.tables:
         for row in tbl.rows:
             for cell in row.cells:
-                out_text_parts.extend(p.text for p in cell.paragraphs)
+                all_paras.extend(cell.paragraphs)
+                for nested_tbl in cell.tables:
+                    for nrow in nested_tbl.rows:
+                        for ncell in nrow.cells:
+                            all_paras.extend(ncell.paragraphs)
+
+    non_empty_paras = [p for p in all_paras if (p.text or "").strip()]
+    report["paragraph_count"] = len(non_empty_paras) if non_empty_paras else len(all_paras)
+    report["table_count"] = len(docx_doc.tables)
+    style_counts = Counter((p.style.name if p.style else "Normal") for p in non_empty_paras or all_paras)
+    report["style_counts"] = dict(style_counts.most_common(8))
+
+    out_text_parts = [p.text for p in all_paras]
 
     with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
         names = zf.namelist()

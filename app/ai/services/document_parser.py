@@ -129,14 +129,19 @@ def _parse_image(data: bytes, filename: str) -> ParsedDocument:
     return ParsedDocument(filename=filename, file_type="image", pages=[page], metadata={})
 
 
+from ...validation import sanitize_sheet_title, sanitize_xml_text
+
+
 def build_docx_bytes(title: str, paragraphs: list[str]) -> bytes:
     """Build a clean DOCX document from title and paragraphs."""
     doc = DocxDocument()
-    if title:
-        doc.add_heading(title, level=1)
+    clean_title = sanitize_xml_text(title)
+    if clean_title:
+        doc.add_heading(clean_title, level=1)
     for para in paragraphs:
-        if para.strip():
-            doc.add_paragraph(para)
+        clean_para = sanitize_xml_text(para)
+        if clean_para.strip():
+            doc.add_paragraph(clean_para)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -185,10 +190,10 @@ def build_pdf_bytes(title: str, paragraphs: list[str]) -> bytes:
 def build_xlsx_bytes(headers: list[str], rows: list[list[Any]], sheet_name: str = "Extracted Data") -> bytes:
     wb = Workbook()
     ws = wb.active
-    ws.title = sheet_name[:31]
-    ws.append(headers)
+    ws.title = sanitize_sheet_title(sheet_name, fallback="Extracted Data")
+    ws.append([sanitize_xml_text(h) for h in headers])
     for row in rows:
-        ws.append([("" if v is None else str(v)) for v in row])
+        ws.append([sanitize_xml_text(v) for v in row])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

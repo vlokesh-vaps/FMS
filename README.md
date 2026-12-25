@@ -7,12 +7,13 @@ A unified, **strictly stateless** document-processing platform built with **Fast
 ## 1. Workspaces & Features
 
 ### A. PDF Tools (`/`)
-18 tools organized into 5 categories with a 5-stage workflow (Upload → Configure → Real Progress Timeline → Result → Error Recovery):
-- **Organize**: Merge PDF (with reordering), Split PDF, Organize PDF
+28 tools organized into 6 categories with a 5-stage workflow (Upload → Configure → Real Progress Timeline → Result → Error Recovery), batch queues, resumable chunked uploads, and input/output integrity validation (`app/validation.py`):
+- **Organize**: Merge PDF (with reordering), Split PDF, Organize PDF, Rotate PDF
 - **Optimize**: Compress PDF
-- **Convert**: PDF to Word (`pdf2docx`), PDF to Excel (`find_tables()`), PDF to PowerPoint, PDF to JPG, Images to PDF, Word/Excel/PowerPoint to PDF (LibreOffice headless in Docker + PyMuPDF fallback)
-- **Edit**: Edit PDF, Watermark PDF, Page Numbers
-- **Security**: Sign PDF, Protect PDF (AES-256), Unlock PDF
+- **Convert**: PDF to Word (`pdf_to_docx_advanced.py` + `pdf_to_docx_qa.py` round-trip QA), PDF to Excel (`find_tables()`), PDF to PowerPoint, PDF to JPG, Images to PDF, Word/Excel/PowerPoint to PDF (LibreOffice headless in Docker + PyMuPDF fallback), HTML to PDF, PDF to PDF/A
+- **Edit**: Edit PDF, Watermark PDF, Page Numbers, Sign PDF
+- **Security**: Protect PDF (AES-256), Unlock PDF
+- **Advanced**: OCR PDF (Tesseract / OCRmyPDF), Redact PDF, Compare PDF, Repair PDF, Extract Text, PDF Metadata, Extract Images
 
 ### B. AI Document Intelligence (`/ai`)
 **Core AI Suite (6 Features):**
@@ -29,12 +30,20 @@ A unified, **strictly stateless** document-processing platform built with **Fast
 9. **AI Text-to-Speech** (`POST /api/v1/tts/synthesize`) — Google open-source `gTTS` MP3 audio in English & Indian languages.
 10. **AI Document Translation** (`POST /api/v1/translation/translate`) — Indian-language **DOCX-only** translation via **Azure AI Translator** (`centralindia`) or **Google Open Source** (`deep-translator`).
 
+### C. Project Monitor (`/monitor`)
+Password-protected operational telemetry and encrypted audit vault (`app/monitoring.py`, configured via `PAPERFORGE_MONITOR_PASSWORD`, `PAPERFORGE_MONITOR_SIGNING_SECRET`, and `PAPERFORGE_MONITOR_TOKEN_TTL_SECONDS`):
+- `POST /api/v1/monitor/unlock` — Authenticate and receive a short-lived monitor token (`X-Monitor-Token`).
+- `GET /api/v1/monitor/summary` — Aggregated counts, status breakdown, and duration metrics.
+- `GET /api/v1/monitor/logs` — Filtered HTTP, PDF tool, and AI operation logs.
+- `GET /api/v1/monitor/export` — Export logs or encrypted vault entries (`?vault_only=true`).
+
 ---
 
-## 2. Stateless & Multi-ERP Architecture (~10 ERPs)
+## 2. Stateless Access & Multi-ERP Architecture (~10 ERPs)
 
 - **Zero Persistent User/Document Data**: No login, no sessions, no chat history DB, no permanent file storage. Temporary files live in per-tenant/per-job directories under `AI_DOC_TEMP_DIR` and are deleted on completion and swept every 60 seconds (`AI_DOC_TEMP_SWEEP_INTERVAL_SECONDS=60`).
-- **Tenant Isolation & Rate Limiting**: Short-lived FMS JWT validation (`iss`, `aud`, `exp`, `mi_id`, `allowed_features`), tenant-bound HMAC download tokens, and per-tenant sliding-window rate limits (`AI_DOC_TENANT_RPM=60`, `AI_DOC_TENANT_MAX_CONCURRENT=5`, `AI_DOC_GLOBAL_HEAVY_CONCURRENCY=8`).
+- **Standalone Access & Optional FMS JWT**: AI endpoints work standalone **without** an FMS access token — when no `Authorization: Bearer` header is provided, requests run under the default `"public"` tenant context with all features enabled (the frontend does not require `/api/v1/ai/dev-token`). When a Bearer token *is* sent (e.g., from VAPS FMS), `iss`, `aud`, `exp`, `mi_id`, and `allowed_features` are strictly validated (`401` on invalid/expired/wrong-audience tokens, `403` on unauthorized features). Tenant-bound HMAC download tokens (`?dt=`) and per-tenant sliding-window rate limits (`AI_DOC_TENANT_RPM=60`, `AI_DOC_TENANT_MAX_CONCURRENT=5`, `AI_DOC_GLOBAL_HEAVY_CONCURRENCY=8`) remain active.
+- **Deployment Note**: Because unauthenticated `/ai` requests share the `"public"` tenant context, restrict public access at the network or reverse-proxy level (VPN, internal network, or Nginx auth) if LLM/translator API keys are configured.
 - **LLM Resilience**: Groq primary LLM (`AI_DOC_GROQ_API_KEY`) with transient `429`/`503` backoff and automatic failover to **OpenRouter** (`AI_DOC_LLM_FALLBACK_PROVIDER=openrouter`, `nvidia/nemotron-3.5-lightning:free` with reasoning enabled).
 
 ---
@@ -47,6 +56,10 @@ FMS_PDF/
 │   ├── main.py                  # FastAPI entrypoint (same-origin, CSP frame-ancestors, 60s temp sweeper)
 │   ├── config.py                # Paperforge settings
 │   ├── pdf_ops.py / advanced_ops.py / jobs.py / storage.py
+│   ├── pdf_to_docx_advanced.py / pdf_to_docx_qa.py  # High-fidelity PDF-to-DOCX + round-trip QA
+│   ├── conversions_advanced.py / ai_conversion_enhancer.py  # Office/HTML/image conversion + OpenCV/ML polish
+│   ├── batch.py / orchestrator.py / validation.py   # Batch jobs, worker queues, chunked upload & integrity checks
+│   ├── monitoring.py            # Password-protected logs & encrypted audit vault
 │   ├── static/ai/               # Built React + Vite + Tailwind frontend bundle
 │   └── ai/
 │       ├── config.py            # AI_DOC_* settings
@@ -91,7 +104,7 @@ npm.cmd run build
 cd ..
 ```
 
-Open `http://localhost:8010/` (PDF Tools) or `http://localhost:8010/ai` (AI Document Intelligence).
+Open `http://localhost:8010/` (PDF Tools), `http://localhost:8010/ai` (AI Document Intelligence), or `http://localhost:8010/monitor` (Project Monitor).
 
 ---
 
@@ -128,6 +141,8 @@ docker compose up --build -d
 ---
 
 ## 6. VAPS FMS Iframe Integration
+
+Sending `payload.token` is **optional** — omit it for standalone/public mode, or include a short-lived FMS JWT to enforce per-tenant isolation, `allowedFeatures`, and rate limits:
 
 ```html
 <iframe
@@ -177,7 +192,7 @@ docker compose up --build -d
 ## 7. Automated Tests
 
 ```powershell
-# Backend tests (24 tests: PDF tools, all AI features, security/cleanup, 10-ERP concurrency)
+# Backend tests (57 tests: PDF tools, advanced PDF-to-DOCX/OCR, batch orchestrator, monitoring, AI features, security/cleanup, 10-ERP concurrency)
 .\.venv\Scripts\python.exe -m pytest tests -v
 
 # Frontend tests & production build

@@ -27,6 +27,7 @@ import { DocumentPreview } from "../../components/workflow/DocumentPreview";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileList } from "../../components/workflow/FileList";
 import { FileUploadZone } from "../../components/workflow/FileUploadZone";
+import { OutputPreviewPanel, type PreviewTarget } from "../../components/workflow/OutputPreviewPanel";
 import { ProcessingTimeline, type ProcessingStage } from "../../components/workflow/ProcessingTimeline";
 import { ResultPanel, type ChainOption } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
@@ -36,20 +37,13 @@ import {
   fetchResultAsFile,
   getBatch,
   inspectFile,
-  previewBatchItemDocx,
-  previewBatchItemStructured,
-  previewJobDocx,
-  previewJobStructured,
   retryBatch,
   runPdfJob,
   uploadFileChunked,
   type BatchItemStatus,
   type BatchStatus,
-  type DocxPreviewResult,
   type PdfInspectResult,
   type PdfJobStatus,
-  type PptxPreviewResult,
-  type XlsxPreviewResult,
 } from "../../services/pdfApi";
 import { PageNumbersWorkspace } from "./PageNumbersWorkspace";
 import { PdfEditorWorkspace } from "./PdfEditorWorkspace";
@@ -147,18 +141,12 @@ export const PdfToolsWorkspace: React.FC = () => {
   const [backendPct, setBackendPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [job, setJob] = useState<PdfJobStatus | null>(null);
-  const [previewResultUrl, setPreviewResultUrl] = useState<string | null>(null);
-  const [docxPreview, setDocxPreview] = useState<DocxPreviewResult | null>(null);
-  const [xlsxPreview, setXlsxPreview] = useState<XlsxPreviewResult | null>(null);
-  const [pptxPreview, setPptxPreview] = useState<PptxPreviewResult | null>(null);
-  const [imagePreviewOpen, setImagePreviewOpen] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [settingsMode, setSettingsMode] = useState<"simple" | "advanced">("simple");
   const [activeBatch, setActiveBatch] = useState<BatchStatus | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
-  const [batchImagePreviewUrls, setBatchImagePreviewUrls] = useState<string[]>([]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewLoadingTaskId, setPreviewLoadingTaskId] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState("");
   const batchPollRef = useRef<number | null>(null);
 
   // Tool-specific settings
@@ -281,16 +269,9 @@ export const PdfToolsWorkspace: React.FC = () => {
   }, []);
 
   const clearPreviews = () => {
-    setDocxPreview(null);
-    setXlsxPreview(null);
-    setPptxPreview(null);
-    setImagePreviewOpen(false);
-    setPreviewError("");
-    setBatchImagePreviewUrls([]);
-    if (previewResultUrl) {
-      URL.revokeObjectURL(previewResultUrl);
-      setPreviewResultUrl(null);
-    }
+    setPreviewTarget(null);
+    setPreviewLoading(false);
+    setPreviewLoadingTaskId(null);
   };
 
   const resetToolState = () => {
@@ -1276,125 +1257,25 @@ export const PdfToolsWorkspace: React.FC = () => {
                 }
               }}
               onPreviewItem={async (item: BatchItemStatus) => {
-                clearPreviews();
-                setPreviewError("");
-                setPreviewLoading(true);
+                if (!item.preview_url && !item.download_url) return;
                 setPreviewLoadingTaskId(item.task_id);
-                try {
-                  const outName = (item.result_names?.[0] || "").toLowerCase();
-                  const outMime = (item.result_types?.[0] || "").toLowerCase();
-                  if (outName.endsWith(".pdf") && item.download_url) {
-                    const res = await fetch(item.download_url);
-                    const blob = await res.blob();
-                    setPreviewResultUrl(URL.createObjectURL(blob));
-                  } else if (outName.endsWith(".docx") && item.preview_url) {
-                    setDocxPreview(await previewBatchItemDocx(item.preview_url));
-                  } else if (outName.endsWith(".xlsx") && item.preview_url) {
-                    setXlsxPreview(await previewBatchItemStructured<XlsxPreviewResult>(item.preview_url));
-                  } else if (outName.endsWith(".pptx") && item.preview_url) {
-                    setPptxPreview(await previewBatchItemStructured<PptxPreviewResult>(item.preview_url));
-                  } else if (outMime.startsWith("image/")) {
-                    setBatchImagePreviewUrls(item.item_urls?.length ? item.item_urls : item.download_url ? [item.download_url] : []);
-                    setImagePreviewOpen(true);
-                  }
-                } catch (err: any) {
-                  setPreviewError(err?.message || "Could not load preview.");
-                } finally {
-                  setPreviewLoading(false);
-                  setPreviewLoadingTaskId(null);
-                }
+                setPreviewTarget({
+                  previewUrl: item.preview_url || `/api/v1/batches/${activeBatch.batch_id}/items/${item.task_id}/preview`,
+                  downloadUrl: item.download_url || undefined,
+                  resultNames: item.result_names,
+                  resultTypes: item.result_types,
+                  itemUrls: item.item_urls,
+                });
               }}
               onNewBatch={resetToolState}
             >
-              {previewLoading && (
-                <div className="space-y-3 rounded-xl border border-[#d6e5f5] bg-[#f4f8fd] p-5 dark:border-[#0d4073] dark:bg-slate-900/80" role="status" aria-live="polite">
-                  <div className="flex items-center gap-2.5 text-xs font-semibold text-[#0463c2] dark:text-sky-300">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Rendering preview… preparing pages, tables &amp; embedded diagrams
-                  </div>
-                  <div className="space-y-2 animate-pulse">
-                    <div className="h-3.5 w-2/5 rounded bg-[#d6e5f5] dark:bg-slate-700" />
-                    <div className="h-3 w-full rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-3 w-11/12 rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-24 w-full rounded-lg bg-slate-200/80 dark:bg-slate-800/80" />
-                  </div>
-                </div>
-              )}
-              {previewError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
-                  {previewError}
-                </div>
-              )}
-              {previewResultUrl && (
-                <iframe src={previewResultUrl} title="Batch PDF Preview" className="h-96 w-full rounded-xl border border-slate-200" />
-              )}
-              {xlsxPreview && (
-                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Excel Workbook Preview ({xlsxPreview.sheet_count} sheet{xlsxPreview.sheet_count === 1 ? "" : "s"})
-                  </div>
-                  {xlsxPreview.sheets.map((sh) => (
-                    <div key={sh.title} className="space-y-1.5">
-                      <span className="text-[11px] font-bold uppercase text-slate-500">{sh.title}</span>
-                      <div className="max-h-60 overflow-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                        <table className="w-full border-collapse text-left text-[11px]">
-                          <tbody>
-                            {sh.rows.map((row, ri) => (
-                              <tr key={ri} className={ri === 0 ? "bg-slate-100 font-semibold dark:bg-slate-800" : "border-t border-slate-100 dark:border-slate-800"}>
-                                {row.map((cell, ci) => (
-                                  <td key={ci} className="border-r border-slate-100 px-2 py-1 dark:border-slate-800">{cell}</td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {pptxPreview && (
-                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    PowerPoint Slide Preview ({pptxPreview.slide_count} slides)
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {pptxPreview.slides.map((sl) => (
-                      <div key={sl.slide} className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-                        <div className="flex items-center justify-between font-semibold text-slate-500">
-                          <span>Slide {sl.slide}</span>
-                          {sl.table_count > 0 && <span>{sl.table_count} table(s)</span>}
-                        </div>
-                        {sl.image && <img src={sl.image} alt={`Slide ${sl.slide}`} className="max-h-40 w-full rounded border object-contain" />}
-                        {sl.texts.slice(0, 4).map((t, idx) => (
-                          <p key={idx} className="line-clamp-2 text-[11px] text-slate-700 dark:text-slate-300">{t}</p>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {imagePreviewOpen && batchImagePreviewUrls.length > 0 && (
-                <div className="grid gap-3 sm:grid-cols-3">
-                  {batchImagePreviewUrls.slice(0, 12).map((u, idx) => (
-                    <img key={idx} src={u} alt={`Output image ${idx + 1}`} className="w-full rounded-xl border border-slate-200 bg-white object-contain" />
-                  ))}
-                </div>
-              )}
-              {docxPreview && (
-                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">Converted Word (DOCX) Preview</span>
-                    <span>
-                      {docxPreview.paragraph_count} paragraphs · {docxPreview.table_count} tables · {docxPreview.image_count} embedded figures
-                    </span>
-                  </div>
-                  <div
-                    className="prose prose-sm max-h-[560px] max-w-none overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-inner [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-bold [&_h3]:text-sm [&_h3]:font-bold [&_p]:my-1.5 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_td]:align-top"
-                    dangerouslySetInnerHTML={{ __html: docxPreview.html }}
-                  />
-                </div>
-              )}
+              <OutputPreviewPanel
+                target={previewTarget}
+                onLoadingChange={(busy) => {
+                  setPreviewLoading(busy);
+                  if (!busy) setPreviewLoadingTaskId(null);
+                }}
+              />
             </BatchQueuePanel>
           )}
           {phase === "result" && job?.download_url && (
@@ -1412,67 +1293,18 @@ export const PdfToolsWorkspace: React.FC = () => {
                 handleChainToTool(nextToolId, f);
               }}
               previewLoading={previewLoading}
-              onPreview={
-                (job.result_names?.[0] || "").endsWith(".pdf")
-                  ? async () => {
-                      clearPreviews();
-                      setPreviewError("");
-                      setPreviewLoading(true);
-                      try {
-                        const res = await fetch(job.download_url!);
-                        const blob = await res.blob();
-                        setPreviewResultUrl(URL.createObjectURL(blob));
-                      } catch (err: any) {
-                        setPreviewError(err?.message || "Could not load PDF preview.");
-                      } finally {
-                        setPreviewLoading(false);
+              onPreview={() =>
+                setPreviewTarget((prev) =>
+                  prev
+                    ? null
+                    : {
+                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                        downloadUrl: job.download_url,
+                        resultNames: job.result_names,
+                        resultTypes: job.result_types,
+                        itemUrls: job.item_urls,
                       }
-                    }
-                  : (job.result_names?.[0] || "").endsWith(".docx")
-                  ? async () => {
-                      clearPreviews();
-                      setPreviewError("");
-                      setPreviewLoading(true);
-                      try {
-                        const prev = await previewJobDocx(job.id);
-                        setDocxPreview(prev);
-                      } catch (err: any) {
-                        setPreviewError(err?.message || "Could not load DOCX preview.");
-                      } finally {
-                        setPreviewLoading(false);
-                      }
-                    }
-                  : (job.result_names?.[0] || "").endsWith(".xlsx")
-                  ? async () => {
-                      clearPreviews();
-                      setPreviewError("");
-                      setPreviewLoading(true);
-                      try {
-                        const prev = await previewJobStructured<XlsxPreviewResult>(job.id);
-                        setXlsxPreview(prev);
-                      } catch (err: any) {
-                        setPreviewError(err?.message || "Could not load Excel preview.");
-                      } finally {
-                        setPreviewLoading(false);
-                      }
-                    }
-                  : (job.result_names?.[0] || "").endsWith(".pptx")
-                  ? async () => {
-                      clearPreviews();
-                      setPreviewError("");
-                      setPreviewLoading(true);
-                      try {
-                        const prev = await previewJobStructured<PptxPreviewResult>(job.id);
-                        setPptxPreview(prev);
-                      } catch (err: any) {
-                        setPreviewError(err?.message || "Could not load PowerPoint preview.");
-                      } finally {
-                        setPreviewLoading(false);
-                      }
-                    }
-                  : (job.result_types?.[0] || "").startsWith("image/")
-                  ? () => setImagePreviewOpen((v) => !v)
-                  : undefined
+                )
               }
               onProcessAnother={resetToolState}
               onBackToTools={() => {
@@ -1480,96 +1312,7 @@ export const PdfToolsWorkspace: React.FC = () => {
                 setSelectedTool(null);
               }}
             >
-              {previewLoading && (
-                <div className="space-y-3 rounded-xl border border-[#d6e5f5] bg-[#f4f8fd] p-5 dark:border-[#0d4073] dark:bg-slate-900/80" role="status" aria-live="polite">
-                  <div className="flex items-center gap-2.5 text-xs font-semibold text-[#0463c2] dark:text-sky-300">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Rendering preview… preparing pages, tables &amp; embedded diagrams
-                  </div>
-                  <div className="space-y-2 animate-pulse">
-                    <div className="h-3.5 w-2/5 rounded bg-[#d6e5f5] dark:bg-slate-700" />
-                    <div className="h-3 w-full rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-3 w-11/12 rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-3 w-4/5 rounded bg-slate-200 dark:bg-slate-800" />
-                    <div className="h-32 w-full rounded-lg bg-slate-200/80 dark:bg-slate-800/80" />
-                  </div>
-                </div>
-              )}
-              {previewError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
-                  {previewError}
-                </div>
-              )}
-              {previewResultUrl && (
-                <iframe src={previewResultUrl} title="Output Preview" className="h-96 w-full rounded-xl border border-slate-200" />
-              )}
-              {xlsxPreview && (
-                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Excel Workbook Preview ({xlsxPreview.sheet_count} sheet{xlsxPreview.sheet_count === 1 ? "" : "s"})
-                  </div>
-                  {xlsxPreview.sheets.map((sh) => (
-                    <div key={sh.title} className="space-y-1.5">
-                      <span className="text-[11px] font-bold uppercase text-slate-500">{sh.title}</span>
-                      <div className="max-h-60 overflow-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                        <table className="w-full border-collapse text-left text-[11px]">
-                          <tbody>
-                            {sh.rows.map((row, ri) => (
-                              <tr key={ri} className={ri === 0 ? "bg-slate-100 font-semibold dark:bg-slate-800" : "border-t border-slate-100 dark:border-slate-800"}>
-                                {row.map((cell, ci) => (
-                                  <td key={ci} className="border-r border-slate-100 px-2 py-1 dark:border-slate-800">{cell}</td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {pptxPreview && (
-                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    PowerPoint Slide Preview ({pptxPreview.slide_count} slides)
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {pptxPreview.slides.map((sl) => (
-                      <div key={sl.slide} className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-                        <div className="flex items-center justify-between font-semibold text-slate-500">
-                          <span>Slide {sl.slide}</span>
-                          {sl.table_count > 0 && <span>{sl.table_count} table(s)</span>}
-                        </div>
-                        {sl.image && <img src={sl.image} alt={`Slide ${sl.slide}`} className="max-h-40 w-full rounded border object-contain" />}
-                        {sl.texts.slice(0, 4).map((t, idx) => (
-                          <p key={idx} className="line-clamp-2 text-[11px] text-slate-700 dark:text-slate-300">{t}</p>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {imagePreviewOpen && job.item_urls && (
-                <div className="grid gap-3 sm:grid-cols-3">
-                  {job.item_urls.slice(0, 12).map((u, idx) => (
-                    <img key={idx} src={u} alt={job.result_names[idx] || `Image ${idx + 1}`} className="w-full rounded-xl border border-slate-200 bg-white object-contain" />
-                  ))}
-                </div>
-              )}
-              {docxPreview && (
-                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">Converted Word (DOCX) Preview</span>
-                    <span>
-                      {docxPreview.paragraph_count} paragraphs · {docxPreview.table_count} tables · {docxPreview.image_count} embedded figures
-                    </span>
-                  </div>
-                  <div
-                    className="prose prose-sm max-h-[560px] max-w-none overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-slate-900 shadow-inner [&_h1]:text-lg [&_h1]:font-bold [&_h2]:text-base [&_h2]:font-bold [&_h3]:text-sm [&_h3]:font-bold [&_p]:my-1.5 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-300 [&_td]:p-2 [&_td]:align-top"
-                    dangerouslySetInnerHTML={{ __html: docxPreview.html }}
-                  />
-                </div>
-              )}
+              <OutputPreviewPanel target={previewTarget} onLoadingChange={setPreviewLoading} />
             </ResultPanel>
           )}
           {phase === "error" && (

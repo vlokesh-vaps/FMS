@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,28 @@ from fastapi import HTTPException
 from .config import Settings
 
 logger = logging.getLogger(__name__)
+
+# Matches NULL bytes, XML 1.0 illegal C0 control characters (preserving \t, \n, \r),
+# lone UTF-16 surrogates, and Unicode non-characters \ufffe / \uffff.
+_INVALID_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_INVALID_SHEET_TITLE_RE = re.compile(r"[\\/?*\[\]:]+")
+
+
+def sanitize_xml_text(value: Any) -> str:
+    """Strip NULL bytes and XML-incompatible control chars while preserving valid Unicode."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if not text:
+        return ""
+    return _INVALID_XML_RE.sub("", text)
+
+
+def sanitize_sheet_title(title: str, fallback: str = "Sheet") -> str:
+    """Produce a safe, XML-compatible Excel sheet name (<= 31 chars)."""
+    cleaned = _INVALID_SHEET_TITLE_RE.sub(" ", sanitize_xml_text(title)).strip(" '")
+    cleaned = re.sub(r"\s+", " ", cleaned)[:31].strip()
+    return cleaned or fallback
 
 # Allowed extensions per tool category
 TOOL_ALLOWED_EXTENSIONS: dict[str, set[str]] = {

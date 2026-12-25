@@ -66,6 +66,66 @@ export interface PptxPreviewResult {
   slides: Array<{ slide: number; texts: string[]; table_count: number; image: string | null }>;
 }
 
+export interface UniversalPreviewResult {
+  type?:
+    | "pdf"
+    | "pdf_iframe"
+    | "pdf_encrypted"
+    | "docx"
+    | "xlsx"
+    | "pptx"
+    | "image"
+    | "image_set"
+    | "zip"
+    | "text"
+    | "json";
+  // PDF / encrypted PDF
+  page?: number;
+  page_count?: number;
+  width?: number;
+  height?: number;
+  image?: string;
+  encrypted?: boolean;
+  needs_password?: boolean;
+  wrong_password?: boolean;
+  message?: string;
+  // DOCX
+  paragraph_count?: number;
+  table_count?: number;
+  image_count?: number;
+  html?: string;
+  // XLSX
+  sheet_count?: number;
+  sheets?: Array<{ title: string; rows: string[][] }>;
+  // PPTX
+  slide_count?: number;
+  slides?: Array<{ slide: number; texts: string[]; table_count: number; image: string | null }>;
+  // Image / ZIP
+  filename?: string;
+  total_items?: number;
+  truncated?: boolean;
+  entries?: Array<{ name: string; size_bytes: number; is_image: boolean }>;
+  images?: Array<{ name: string; data_uri: string }>;
+  // Text / JSON
+  content?: string;
+  total_chars?: number;
+}
+
+export async function fetchResultPreview(
+  previewUrl: string,
+  options: { index?: number; page?: number; dpi?: number; password?: string } = {}
+): Promise<UniversalPreviewResult> {
+  const url = new URL(previewUrl, window.location.origin);
+  if (options.index !== undefined) url.searchParams.set("index", String(options.index));
+  if (options.page !== undefined) url.searchParams.set("page", String(options.page));
+  if (options.dpi !== undefined) url.searchParams.set("dpi", String(options.dpi));
+  if (options.password) url.searchParams.set("password", options.password);
+  const res = await fetch(url.toString());
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(humanizeApiError(body.detail, res.status));
+  return body as UniversalPreviewResult;
+}
+
 export interface MonitorEvent {
   id: string;
   timestamp: string;

@@ -33,6 +33,7 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
 from .pdf_ops import PdfOperationError, PdfResult, _open
+from .validation import sanitize_xml_text
 from .pdf_to_docx_qa import (
     ChromeBand,
     ChromeSpec,
@@ -590,7 +591,7 @@ def _normalize_run_bullets(paragraph: Any, stats: ConversionStats) -> None:
         if is_sym_font:
             stripped = txt.strip()
             if stripped in _BULLET_CHAR_MAP:
-                run.text = txt.replace(stripped, _BULLET_CHAR_MAP[stripped])
+                run.text = sanitize_xml_text(txt.replace(stripped, _BULLET_CHAR_MAP[stripped]))
                 run.font.name = "Calibri"
                 stats.bullets_fixed += 1
         elif has_pua:
@@ -599,13 +600,13 @@ def _normalize_run_bullets(paragraph: Any, stats: ConversionStats) -> None:
                 if ch in new_txt and ch != "•":
                     new_txt = new_txt.replace(ch, "•")
             if new_txt != txt:
-                run.text = new_txt
+                run.text = sanitize_xml_text(new_txt)
                 stats.bullets_fixed += 1
 
     # 2. Fix leaked ASCII 'z' bullet prefixes at paragraph start OR after soft line breaks
     #    (pdf2docx sometimes merges consecutive list lines into one paragraph with '\n').
     full_text = paragraph.text or ""
-    if re.search(r"(?:^|\n)\s*z(?:\t+|\s{2,})[A-Za-z0-9(\[]|(?:^|\n)\s*z\s+[A-Z]", full_text):
+    if re.search(r"(?:^|\n)\s*z(?:\t+|\s+)[A-Za-z0-9(\[]", full_text):
         at_line_start = True
         for run in runs:
             txt = run.text or ""
@@ -1159,7 +1160,7 @@ def _populate_chrome_target(
 
     def _emit_zone(text: str, add_pn: bool) -> None:
         if text:
-            rn = p.add_run(text)
+            rn = p.add_run(sanitize_xml_text(text))
             _style_run(rn)
             if accent_rgb and not is_footer:
                 rn.font.bold = True
@@ -1287,8 +1288,17 @@ def _apply_semantic_word_styles(doc: Document, stats: ConversionStats) -> None:
     """Promote Normal paragraphs to Heading 1/2/3, List Paragraph, Caption, or Body Text."""
     from collections import Counter
 
+    # Include paragraphs nested inside layout/sidebar tables (skip 1-cell badges)
+    target_paras: list[Any] = list(doc.paragraphs)
+    for tbl in doc.tables:
+        if len(tbl.rows) == 1 and len(tbl.columns) == 1:
+            continue
+        for row in tbl.rows:
+            for cell in row.cells:
+                target_paras.extend(cell.paragraphs)
+
     sizes: list[float] = []
-    for p in doc.paragraphs:
+    for p in target_paras:
         if not p.text.strip():
             continue
         for r in p.runs:
@@ -1302,7 +1312,7 @@ def _apply_semantic_word_styles(doc: Document, stats: ConversionStats) -> None:
 
     applied: Counter[str] = Counter()
     bullet_prefixes = ("•", "▪", "◆", "❖", "➢", "✓", "▸", "▲", "- ", "* ")
-    for p in doc.paragraphs:
+    for p in target_paras:
         txt = (p.text or "").strip()
         if not txt:
             continue
@@ -1417,7 +1427,7 @@ def _postprocess_docx(
             if len(refined) == len(plain_prose_candidates):
                 for p, new_txt in zip(plain_prose_candidates, refined):
                     if new_txt and p.runs:
-                        p.runs[0].text = new_txt
+                        p.runs[0].text = sanitize_xml_text(new_txt)
                 stats.ai_provider = provider
 
     for tbl in doc.tables:
@@ -1586,6 +1596,369 @@ def _build_exact_visual_docx(
     )
 
 
+def _detect_vertical_divider(
+    page: fitz.Page,
+) -> tuple[str, float, str, float, float, float] | None:
+    """Detect a tall vertical margin divider rule separating a sidebar from main content.
+
+    Returns ``(side, x_center, color_hex, line_width_pt, y0, y1)`` or ``None``.
+    """
+    pw, ph = page.rect.width, page.rect.height
+    best: tuple[str, float, str, float, float, float] | None = None
+    best_h = 0.0
+    for d in page.get_drawings():
+        r = fitz.Rect(d["rect"])
+        if r.height > ph * 0.45 and r.width < 18:
+            cx = (r.x0 + r.x1) * 0.5
+            if cx < pw * 0.32:
+                side = "left"
+            elif cx > pw * 0.68:
+                side = "right"
+            else:
+                continue
+            if r.height > best_h:
+                stroke_hex = _rgb_tuple_to_hex(d.get("color")) or _rgb_tuple_to_hex(d.get("fill")) or "CBD5E1"
+                lw = float(d.get("width") or r.width or 1.5)
+                if lw < 0.75:
+                    lw = 1.0
+                best = (side, cx, stroke_hex, lw, r.y0, r.y1)
+                best_h = r.height
+    return best
+
+
+def _detect_single_page_footer_band(
+    page: fitz.Page,
+    bg_rects: list[tuple[fitz.Rect, str, str | None, bool]],
+) -> tuple[float, str, float, list[dict[str, Any]]] | None:
+    """Detect a bottom horizontal rule + footer items on single-page PDFs.
+
+    Returns ``(y_cutoff, rule_hex, rule_lw_pt, footer_line_dicts)`` or ``None``.
+    """
+    pw, ph = page.rect.width, page.rect.height
+    rule_hit: tuple[float, str, float] | None = None
+    for d in page.get_drawings():
+        r = fitz.Rect(d["rect"])
+        if r.width > pw * 0.55 and r.height <= 4.0 and r.y0 > ph * 0.88:
+            color_hex = _rgb_tuple_to_hex(d.get("color")) or _rgb_tuple_to_hex(d.get("fill")) or "231F20"
+            lw = float(d.get("width") or 1.0)
+            if rule_hit is None or r.y0 < rule_hit[0]:
+                rule_hit = (r.y0, color_hex, max(0.5, lw))
+    if rule_hit is None:
+        return None
+    rule_y, rule_hex, rule_lw = rule_hit
+    y_cutoff = max(ph * 0.88, rule_y - 26.0)
+    footer_lines: list[dict[str, Any]] = []
+    for blk in page.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            lb = fitz.Rect(ln["bbox"])
+            if lb.y0 >= y_cutoff and lb.y1 <= rule_y + 16.0:
+                if any(str(s.get("text", "")).strip() for s in ln.get("spans", [])):
+                    footer_lines.append(ln)
+    if not footer_lines:
+        return None
+    # Adjust cutoff just above the topmost footer line or enclosing badge rect
+    top_y = min(ln["bbox"][1] for ln in footer_lines)
+    for ln in footer_lines:
+        m = _match_bg_rect(fitz.Rect(ln["bbox"]), bg_rects, min_overlap=0.25)
+        if m:
+            for br, _fh, _sh, _dk in bg_rects:
+                if br.intersects(fitz.Rect(ln["bbox"])) and br.y0 >= ph * 0.88:
+                    top_y = min(top_y, br.y0)
+    return (top_y - 2.0, rule_hex, rule_lw, footer_lines)
+
+
+def _set_cell_borders_custom(
+    cell: Any,
+    *,
+    top: tuple[str, int] | None = None,
+    bottom: tuple[str, int] | None = None,
+    left: tuple[str, int] | None = None,
+    right: tuple[str, int] | None = None,
+    fill_hex: str | None = None,
+    margins_dxa: tuple[int, int, int, int] = (40, 40, 80, 80),
+) -> None:
+    """Apply explicit per-edge borders (``(hex, sz_eighths_pt)`` or ``None`` for none) and optional shading."""
+    tc_pr = cell._tc.get_or_add_tcPr()
+    old_bdr = tc_pr.find(qn("w:tcBorders"))
+    if old_bdr is not None:
+        tc_pr.remove(old_bdr)
+    borders = OxmlElement("w:tcBorders")
+    for edge_name, spec in (("top", top), ("left", left), ("bottom", bottom), ("right", right)):
+        edge = OxmlElement(f"w:{edge_name}")
+        if spec is None:
+            edge.set(qn("w:val"), "none")
+            edge.set(qn("w:sz"), "0")
+            edge.set(qn("w:space"), "0")
+            edge.set(qn("w:color"), "auto")
+        else:
+            edge.set(qn("w:val"), "single")
+            edge.set(qn("w:sz"), str(max(2, int(spec[1]))))
+            edge.set(qn("w:space"), "0")
+            edge.set(qn("w:color"), spec[0])
+        borders.append(edge)
+    tc_pr.append(borders)
+
+    old_shd = tc_pr.find(qn("w:shd"))
+    if old_shd is not None:
+        tc_pr.remove(old_shd)
+    if fill_hex:
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), fill_hex)
+        tc_pr.append(shd)
+
+    old_mar = tc_pr.find(qn("w:tcMar"))
+    if old_mar is not None:
+        tc_pr.remove(old_mar)
+    tc_mar = OxmlElement("w:tcMar")
+    for side, dxa in zip(("top", "bottom", "left", "right"), margins_dxa):
+        m = OxmlElement(f"w:{side}")
+        m.set(qn("w:w"), str(dxa))
+        m.set(qn("w:type"), "dxa")
+        tc_mar.append(m)
+    tc_pr.append(tc_mar)
+
+
+def _set_run_shading(run: Any, fill_hex: str) -> None:
+    """Apply inline background shading (<w:shd>) to a Word run."""
+    r_pr = run._r.get_or_add_rPr()
+    old = r_pr.find(qn("w:shd"))
+    if old is not None:
+        r_pr.remove(old)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    r_pr.append(shd)
+
+
+def _set_table_col_widths_dxa(tbl: Any, widths_dxa: list[int]) -> None:
+    """Set fixed OOXML table width, tblLayout=fixed, and tblGrid column widths."""
+    tbl_pr = tbl._tbl.tblPr
+    if tbl_pr is None:
+        tbl_pr = OxmlElement("w:tblPr")
+        tbl._tbl.insert(0, tbl_pr)
+    for tag in ("w:tblW", "w:tblLayout", "w:tblBorders"):
+        old = tbl_pr.find(qn(tag))
+        if old is not None:
+            tbl_pr.remove(old)
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(sum(widths_dxa)))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tbl_pr.append(layout)
+    tbl_bdr = OxmlElement("w:tblBorders")
+    for edge_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        e = OxmlElement(f"w:{edge_name}")
+        e.set(qn("w:val"), "none")
+        tbl_bdr.append(e)
+    tbl_pr.append(tbl_bdr)
+
+    old_grid = tbl._tbl.find(qn("w:tblGrid"))
+    if old_grid is not None:
+        tbl._tbl.remove(old_grid)
+    grid = OxmlElement("w:tblGrid")
+    for w in widths_dxa:
+        gc = OxmlElement("w:gridCol")
+        gc.set(qn("w:w"), str(w))
+        grid.append(gc)
+    tbl_pr.addnext(grid)
+
+    for row in tbl.rows:
+        for ci, w in enumerate(widths_dxa):
+            tc_pr = row.cells[ci]._tc.get_or_add_tcPr()
+            old_cw = tc_pr.find(qn("w:tcW"))
+            if old_cw is not None:
+                tc_pr.remove(old_cw)
+            cw = OxmlElement("w:tcW")
+            cw.set(qn("w:w"), str(w))
+            cw.set(qn("w:type"), "dxa")
+            tc_pr.append(cw)
+
+
+def _apply_single_page_footer(
+    doc: Document,
+    pw_pt: float,
+    rule_hex: str,
+    rule_lw: float,
+    footer_lines: list[dict[str, Any]],
+    bg_rects: list[tuple[fitz.Rect, str, str | None, bool]],
+    stats: ConversionStats,
+) -> None:
+    """Render single-page bottom rule + shaded badge/labels as a real Word footer."""
+    sec = doc.sections[0]
+    ftr = sec.footer
+    ftr.is_linked_to_previous = False
+    for p_old in list(ftr.paragraphs):
+        p_old.text = ""
+    if ftr.paragraphs:
+        ftr.paragraphs[0].paragraph_format.space_before = Pt(0)
+        ftr.paragraphs[0].paragraph_format.space_after = Pt(0)
+        ftr.paragraphs[0].paragraph_format.line_spacing = Pt(1)
+
+    content_w_dxa = max(4000, int((pw_pt - 72.0) / 72.0 * 1440))
+    left_lines = [ln for ln in footer_lines if ((ln["bbox"][0] + ln["bbox"][2]) * 0.5) < pw_pt * 0.5]
+    right_lines = [ln for ln in footer_lines if ((ln["bbox"][0] + ln["bbox"][2]) * 0.5) >= pw_pt * 0.5]
+    rule_spec = (rule_hex, max(4, int(round(rule_lw * 8))))
+
+    badge_w_dxa = 900
+    right_w_dxa = max(1200, content_w_dxa - badge_w_dxa)
+    tbl = ftr.add_table(rows=1, cols=2, width=Pt(pw_pt - 72.0))
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_col_widths_dxa(tbl, [badge_w_dxa, right_w_dxa])
+
+    def _populate_footer_cell(cell: Any, lines_group: list[dict[str, Any]], align: Any, is_left: bool) -> None:
+        fill_hex: str | None = None
+        for ln in lines_group:
+            hit = _match_bg_rect(fitz.Rect(ln["bbox"]), bg_rects, min_overlap=0.25)
+            if hit:
+                fill_hex = hit[0]
+                break
+        if fill_hex is None and is_left:
+            # Check slightly expanded box for tight badge labels
+            for ln in lines_group:
+                exp = fitz.Rect(ln["bbox"]) + (-4, -2, 4, 2)
+                hit = _match_bg_rect(exp, bg_rects, min_overlap=0.20)
+                if hit:
+                    fill_hex = hit[0]
+                    break
+        if is_left and fill_hex:
+            _set_cell_borders_custom(cell, bottom=rule_spec, fill_hex=fill_hex, margins_dxa=(30, 30, 70, 70))
+        elif is_left:
+            _set_cell_borders_custom(cell, bottom=rule_spec, margins_dxa=(30, 30, 0, 70))
+        else:
+            _set_cell_borders_custom(cell, bottom=rule_spec, margins_dxa=(30, 30, 70, 0))
+        p = cell.paragraphs[0]
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        for idx_l, ln in enumerate(lines_group):
+            if idx_l > 0:
+                p.add_run(" ")
+            for sp in ln.get("spans", []):
+                txt = sanitize_xml_text(sp.get("text", "")).strip()
+                if not txt:
+                    continue
+                r = p.add_run(txt)
+                font_raw = str(sp.get("font", ""))
+                flags = int(sp.get("flags", 0))
+                r.font.name = _map_pdf_font(font_raw)
+                r.font.size = Pt(max(7.0, min(14.0, float(sp.get("size", 10.0)))))
+                if (flags & 16) or ("bold" in font_raw.lower()):
+                    r.bold = True
+                if (flags & 2) or ("italic" in font_raw.lower()) or ("oblique" in font_raw.lower()):
+                    r.italic = True
+                if fill_hex and _is_dark_hex(fill_hex):
+                    r.font.color.rgb = RGBColor(255, 255, 255)
+                else:
+                    rgb = _hex_from_int_color(sp.get("color"))
+                    if rgb is not None:
+                        r.font.color.rgb = rgb
+
+    _populate_footer_cell(tbl.rows[0].cells[0], left_lines, WD_ALIGN_PARAGRAPH.CENTER, is_left=True)
+    _populate_footer_cell(tbl.rows[0].cells[1], right_lines, WD_ALIGN_PARAGRAPH.RIGHT, is_left=False)
+    stats.footers_reconstructed += 1
+
+
+def _try_split_icon_and_text_banner(
+    page: fitz.Page,
+    d_rect: fitz.Rect,
+    bg_rects: list[tuple[fitz.Rect, str, str | None, bool]],
+) -> tuple[fitz.Rect, fitz.Rect, str, list[dict[str, Any]]] | None:
+    """Split a composite icon + solid single-rect text banner (e.g. target icon + 'OBJECTIVES').
+
+    Returns ``(icon_rect, banner_rect, banner_fill_hex, banner_spans)`` or ``None``.
+    """
+    drawings_in = [
+        d for d in page.get_drawings()
+        if d_rect.contains(fitz.Rect(d["rect"]) & page.rect)
+        and not _is_chrome_drawing(fitz.Rect(d["rect"]), page.rect)
+    ]
+    if len(drawings_in) < 3:
+        return None
+    # Look for a single solid filled iso-rectangle on the right containing short editable text
+    banner_candidates: list[tuple[fitz.Rect, str, list[dict[str, Any]]]] = []
+    for d in drawings_in:
+        fh = _rgb_tuple_to_hex(d.get("fill"))
+        if not fh or _is_near_white_hex(fh) or _has_non_iso_items(d):
+            continue
+        br = fitz.Rect(d["rect"])
+        if br.width < 32 or br.height < 12 or br.height > 44:
+            continue
+        if br.width > d_rect.width * 0.85:
+            continue
+        # Ensure this rect sits clearly to the right of the remaining icon paths
+        other_rects = [fitz.Rect(od["rect"]) for od in drawings_in if od is not d]
+        left_others = [orct for orct in other_rects if orct.x1 <= br.x0 + 2.0]
+        if len(left_others) < 2 or len(left_others) != len(other_rects):
+            continue
+        inner_spans: list[dict[str, Any]] = []
+        for blk in page.get_text("dict").get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                for sp in ln.get("spans", []):
+                    sb = fitz.Rect(sp["bbox"])
+                    if br.intersects(sb) and (br & sb).get_area() >= sb.get_area() * 0.5 and sp.get("text", "").strip():
+                        inner_spans.append(sp)
+        if not inner_spans:
+            continue
+        total_txt = "".join(str(s.get("text", "")) for s in inner_spans).strip()
+        if 1 <= len(total_txt) <= 40:
+            banner_candidates.append((br, fh, inner_spans))
+    if len(banner_candidates) != 1:
+        return None
+    br, fh, inner_spans = banner_candidates[0]
+    other_rects = [fitz.Rect(od["rect"]) for od in drawings_in if fitz.Rect(od["rect"]) != br]
+    icon_rect = fitz.Rect(other_rects[0])
+    for r in other_rects[1:]:
+        icon_rect |= r
+    icon_rect = (icon_rect + (-2, -2, 2, 2)) & page.rect
+    return icon_rect, br, fh, inner_spans
+
+
+def _is_single_solid_badge_region(
+    page: fitz.Page,
+    d_rect: fitz.Rect,
+) -> tuple[fitz.Rect, str, list[dict[str, Any]]] | None:
+    """Return ``(badge_rect, fill_hex, inner_spans)`` if ``d_rect`` is just 1 solid filled rect with short text."""
+    drawings_in = [
+        d for d in page.get_drawings()
+        if d_rect.intersects(fitz.Rect(d["rect"]))
+        and (d_rect & fitz.Rect(d["rect"])).get_area() >= fitz.Rect(d["rect"]).get_area() * 0.7
+        and not _is_chrome_drawing(fitz.Rect(d["rect"]), page.rect)
+    ]
+    if len(drawings_in) != 1:
+        return None
+    d = drawings_in[0]
+    if _has_non_iso_items(d):
+        return None
+    fh = _rgb_tuple_to_hex(d.get("fill"))
+    if not fh or _is_near_white_hex(fh):
+        return None
+    br = fitz.Rect(d["rect"])
+    inner_spans: list[dict[str, Any]] = []
+    for blk in page.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            for sp in ln.get("spans", []):
+                sb = fitz.Rect(sp["bbox"])
+                if br.intersects(sb) and (br & sb).get_area() >= sb.get_area() * 0.5 and sp.get("text", "").strip():
+                    inner_spans.append(sp)
+    if not inner_spans:
+        return None
+    total_txt = "".join(str(s.get("text", "")) for s in inner_spans).strip()
+    if 1 <= len(total_txt) <= 32:
+        return br, fh, inner_spans
+    return None
+
+
 def _reconstruct_page_aware_docx(
     source_doc: fitz.Document,
     classifications: list[PageClassification],
@@ -1695,7 +2068,7 @@ def _reconstruct_page_aware_docx(
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
                 for ri, rvals in enumerate(cv_rows):
                     for ci in range(ncols):
-                        val = rvals[ci] if ci < len(rvals) else ""
+                        val = sanitize_xml_text(rvals[ci] if ci < len(rvals) else "")
                         cell = tbl.rows[ri].cells[ci]
                         cell.text = val
                         _apply_cell_borders_and_shading(cell, fill_hex="0D4073" if ri == 0 else ("F4F7FB" if ri % 2 == 1 else None))
@@ -1714,14 +2087,30 @@ def _reconstruct_page_aware_docx(
                     stats.ai_enhanced = True
                     stats.ai_provider = provider
                 for ln in lines_ocr:
-                    p = output.add_paragraph(ln)
+                    clean_ln = sanitize_xml_text(ln)
+                    if not clean_ln.strip():
+                        continue
+                    p = output.add_paragraph(clean_ln)
                     if fix_formatting:
                         _normalize_run_bullets(p, stats)
                     p.style = output.styles["Body Text"]
             continue
 
+        # Single-page bottom rule + footer badge/labels -> genuine Word footer
+        sp_footer = (
+            _detect_single_page_footer_band(page, bg_rects)
+            if (styled_colors and not has_ftr and len(source_doc) == 1)
+            else None
+        )
+        if sp_footer is not None:
+            y_max = min(y_max, sp_footer[0])
+            _apply_single_page_footer(output, cur_w, sp_footer[1], sp_footer[2], sp_footer[3], bg_rects, stats)
+
         # 1. Detect embedded images & composite vector diagrams FIRST so fake banner tables are skipped
+        #    Keep single-rect solid badges (e.g. "11") and icon+banner text (e.g. target + "OBJECTIVES") editable!
         diagram_items: list[tuple[float, fitz.Rect, bytes]] = []
+        badge_items: list[tuple[float, fitz.Rect, str, list[dict[str, Any]]]] = []
+        icon_banner_items: list[tuple[float, fitz.Rect, bytes, fitz.Rect, str, list[dict[str, Any]]]] = []
         diag_label_rects: list[fitz.Rect] = []
         diag_rects: list[fitz.Rect] = []
         if preserve_images:
@@ -1729,6 +2118,23 @@ def _reconstruct_page_aware_docx(
                 for d_rect, labels in _detect_diagram_regions(page):
                     if d_rect.y1 <= y_min + 2 or d_rect.y0 >= y_max - 2:
                         continue
+                    if styled_colors:
+                        single_badge = _is_single_solid_badge_region(page, d_rect)
+                        if single_badge is not None:
+                            b_rect_s, b_fill, b_spans = single_badge
+                            badge_items.append((b_rect_s.y0, b_rect_s, b_fill, b_spans))
+                            diag_rects.append(d_rect)
+                            diag_label_rects.extend(labels)
+                            continue
+                        split_ib = _try_split_icon_and_text_banner(page, d_rect, bg_rects)
+                        if split_ib is not None:
+                            ic_rect, bn_rect, bn_fill, bn_spans = split_ib
+                            ic_pix = page.get_pixmap(clip=ic_rect, dpi=220, alpha=False)
+                            icon_banner_items.append((ic_rect.y0, ic_rect, ic_pix.tobytes("png"), bn_rect, bn_fill, bn_spans))
+                            diag_rects.append(d_rect)
+                            diag_label_rects.extend(labels)
+                            stats.diagrams_preserved += 1
+                            continue
                     pix = page.get_pixmap(clip=d_rect, dpi=220, alpha=False)
                     diagram_items.append((d_rect.y0, d_rect, pix.tobytes("png")))
                     diag_rects.append(d_rect)
@@ -1873,9 +2279,15 @@ def _reconstruct_page_aware_docx(
             if cls_info.has_columns and b_rect.width < cur_w * 0.56:
                 col_group = 0 if ((b_rect.x0 + b_rect.x1) * 0.5) < cur_w * 0.50 else 1
 
-            # Partition kept_lines into separate logical paragraphs on list starts or heading transitions
+            # Partition kept_lines into separate logical paragraphs on list starts, heading transitions,
+            # extra vertical gaps, or short sentence-ending lines (prevents merging consecutive paragraphs).
             cur_group: list[dict[str, Any]] = []
             prev_is_heading = False
+            prev_line_txt = ""
+            prev_line_x1 = 0.0
+            prev_line_y1 = 0.0
+            prev_line_h = 12.0
+            blk_x1 = float(b_rect.x1)
             for ln in kept_lines:
                 ln_txt = "".join(str(s.get("text", "")) for s in ln.get("spans", [])).strip()
                 ln_sizes = [float(s.get("size", 10.0)) for s in ln.get("spans", []) if s.get("text", "").strip()]
@@ -1883,8 +2295,24 @@ def _reconstruct_page_aware_docx(
                 ln_bold = all((int(s.get("flags", 0)) & 16) or ("bold" in str(s.get("font", "")).lower()) for s in ln.get("spans", []) if s.get("text", "").strip())
                 is_heading_line = (ln_max_sz >= median_pt * 1.15) or (ln_bold and len(ln_txt) <= 80 and not ln_txt.endswith("."))
                 is_list_line = bool(_list_start_re.match(ln_txt))
+                ln_box = ln["bbox"]
+                line_gap = float(ln_box[1]) - prev_line_y1
+                is_para_break = (
+                    bool(cur_group)
+                    and not is_heading_line
+                    and not prev_is_heading
+                    and prev_line_txt.endswith((".", "?", "!"))
+                    and (
+                        prev_line_x1 < blk_x1 - max(36.0, median_pt * 3.0)
+                        or line_gap > prev_line_h * 0.55
+                    )
+                )
 
-                if cur_group and (is_list_line or (prev_is_heading != is_heading_line and len(cur_group) >= 1 and (prev_is_heading or is_heading_line))):
+                if cur_group and (
+                    is_list_line
+                    or is_para_break
+                    or (prev_is_heading != is_heading_line and len(cur_group) >= 1 and (prev_is_heading or is_heading_line))
+                ):
                     g_rect = fitz.Rect(cur_group[0]["bbox"])
                     for gl in cur_group[1:]:
                         g_rect |= fitz.Rect(gl["bbox"])
@@ -1892,6 +2320,10 @@ def _reconstruct_page_aware_docx(
                     cur_group = []
                 cur_group.append(ln)
                 prev_is_heading = is_heading_line
+                prev_line_txt = ln_txt
+                prev_line_x1 = float(ln_box[2])
+                prev_line_y1 = float(ln_box[3])
+                prev_line_h = max(6.0, float(ln_box[3]) - float(ln_box[1]))
 
             if cur_group:
                 g_rect = fitz.Rect(cur_group[0]["bbox"])
@@ -1905,21 +2337,37 @@ def _reconstruct_page_aware_docx(
             flow_elements.append((y0, 0, "table", (tr, rows_data)))
         for y0, dr, png_bytes in diagram_items:
             flow_elements.append((y0, 0, "image", (dr, png_bytes)))
+        for y0, br, bf, bsp in badge_items:
+            flow_elements.append((y0, 0, "badge", (br, bf, bsp)))
+        for y0, ir, ic_png, br, bf, bsp in icon_banner_items:
+            flow_elements.append((y0, 0, "icon_banner", (ir, ic_png, br, bf, bsp)))
         for col_grp, y0, x0, blk in text_items:
             sort_y = y0 if not cls_info.has_columns else (y0 * 0.25 if col_grp == 0 else y0 * 0.25 + cur_h)
             flow_elements.append((sort_y, col_grp, "text", blk))
 
         flow_elements.sort(key=lambda e: (e[0], e[1]))
 
-        for _sy, _cg, kind, payload in flow_elements:
+        # Helper to check invisible white-on-white spans (e.g. hidden PDF header masks)
+        def _is_invisible_white_span(sp_d: dict[str, Any], parent_bg_dark: bool) -> bool:
+            if parent_bg_dark:
+                return False
+            cval = sp_d.get("color")
+            if cval is None:
+                return False
+            rv, gv, bv = (cval >> 16) & 0xFF, (cval >> 8) & 0xFF, cval & 0xFF
+            if rv > 245 and gv > 245 and bv > 245:
+                sp_hit = _match_bg_rect(fitz.Rect(sp_d["bbox"]), bg_rects, min_overlap=0.30) if styled_colors else None
+                return not (sp_hit and sp_hit[2])
+            return False
+
+        def _render_element(container: Any, kind: str, payload: Any, avail_w_in: float, col_x0: float = 0.0, col_w: float = cur_w) -> None:
             if kind == "table":
                 t_rect, rows_data = payload
                 ncols = max(len(r) for r in rows_data)
-                tbl = output.add_table(rows=len(rows_data), cols=ncols)
+                tbl = container.add_table(rows=len(rows_data), cols=ncols)
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
                 tbl.autofit = False
-                col_w_in = min(page_content_w_in, max(2.0, t_rect.width / 72.0)) / max(1, ncols)
-                # Sample actual PDF fill colors for table header & body rows
+                col_w_in = min(avail_w_in, max(2.0, t_rect.width / 72.0)) / max(1, ncols)
                 hdr_slice = fitz.Rect(t_rect.x0 + 4, t_rect.y0 + 4, t_rect.x1 - 4, min(t_rect.y1, t_rect.y0 + (t_rect.height / max(1, len(rows_data))) * 0.9))
                 hdr_match = _match_bg_rect(hdr_slice, bg_rects, min_overlap=0.30) if styled_colors else None
                 hdr_fill = hdr_match[0] if hdr_match else (accent_hex or "0D4073")
@@ -1931,7 +2379,7 @@ def _reconstruct_page_aware_docx(
 
                 for ri, rvals in enumerate(rows_data):
                     for ci in range(ncols):
-                        val = rvals[ci] if ci < len(rvals) else ""
+                        val = sanitize_xml_text(rvals[ci] if ci < len(rvals) else "")
                         cell = tbl.rows[ri].cells[ci]
                         cell.width = Inches(col_w_in)
                         p = cell.paragraphs[0]
@@ -1946,20 +2394,74 @@ def _reconstruct_page_aware_docx(
                             _apply_cell_borders_and_shading(cell, fill_hex=hdr_fill, border_hex=hdr_border)
                         else:
                             _apply_cell_borders_and_shading(cell, fill_hex=body_fill if (body_match or ri % 2 == 1) else None, border_hex=hdr_border if body_match else "CBD5E1")
-                _repair_table_xml(tbl, printable_dxa, stats)
+                _repair_table_xml(tbl, int(avail_w_in * 1440), stats)
+            elif kind == "badge":
+                br, bf, bsp = payload
+                p_sp = container.add_paragraph()
+                p_sp.paragraph_format.space_before = Pt(2)
+                p_sp.paragraph_format.space_after = Pt(2)
+                p_sp.paragraph_format.line_spacing = Pt(2)
+                box_w_pt = max(28.0, br.width + 6.0)
+                box_dxa = int(box_w_pt / 72.0 * 1440)
+                btbl = container.add_table(rows=1, cols=1)
+                btbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                _set_table_col_widths_dxa(btbl, [box_dxa])
+                cell = btbl.rows[0].cells[0]
+                _set_cell_borders_custom(cell, fill_hex=bf, margins_dxa=(50, 50, 60, 60))
+                cp = cell.paragraphs[0]
+                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                cp.paragraph_format.space_before = Pt(0)
+                cp.paragraph_format.space_after = Pt(0)
+                for sp in bsp:
+                    r = cp.add_run(sanitize_xml_text(sp.get("text", "")).strip())
+                    font_raw = str(sp.get("font", ""))
+                    r.font.name = _map_pdf_font(font_raw)
+                    r.font.size = Pt(max(8.0, min(36.0, float(sp.get("size", 14.0)))))
+                    r.bold = True
+                    r.font.color.rgb = RGBColor(255, 255, 255) if _is_dark_hex(bf) else (_hex_from_int_color(sp.get("color")) or RGBColor(35, 31, 32))
+                # Ensure tiny breathing gap below badge
+                p_after = container.add_paragraph()
+                p_after.paragraph_format.space_before = Pt(0)
+                p_after.paragraph_format.space_after = Pt(2)
+                p_after.paragraph_format.line_spacing = Pt(2)
+            elif kind == "icon_banner":
+                ir, ic_png, br, bf, bsp = payload
+                p_ib = container.add_paragraph()
+                p_ib.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                p_ib.paragraph_format.space_before = Pt(8)
+                p_ib.paragraph_format.space_after = Pt(4)
+                ic_w_in = max(0.32, min(0.85, (ir.width / 72.0) * 0.92))
+                p_ib.add_run().add_picture(io.BytesIO(ic_png), width=Inches(ic_w_in))
+                p_ib.add_run("  ")
+                for sp in bsp:
+                    txt = sanitize_xml_text(sp.get("text", "")).strip()
+                    if not txt:
+                        continue
+                    r = p_ib.add_run(f" {txt} ")
+                    font_raw = str(sp.get("font", ""))
+                    r.font.name = _map_pdf_font(font_raw)
+                    r.font.size = Pt(max(8.0, min(20.0, float(sp.get("size", 12.0)))))
+                    r.bold = True
+                    r.font.color.rgb = RGBColor(255, 255, 255) if _is_dark_hex(bf) else (_hex_from_int_color(sp.get("color")) or RGBColor(35, 31, 32))
+                    _set_run_shading(r, bf)
             elif kind == "image":
                 dr, png_bytes = payload
-                # Keep small textbook margin/sidebar icons compact & aligned to their side instead of huge center breaks
+                is_sidebar_col = col_w < cur_w * 0.36
                 is_left_sidebar = dr.x1 < cur_w * 0.24 and dr.width < 130 and dr.height < 120
                 is_right_sidebar = dr.x0 > cur_w * 0.76 and dr.width < 130 and dr.height < 120
-                p_img = output.add_paragraph()
-                if is_left_sidebar or is_right_sidebar:
-                    width_in = min(0.75, max(0.35, dr.width / 72.0 * 0.65))
+                p_img = container.add_paragraph()
+                if is_sidebar_col:
+                    width_in = min(avail_w_in * 0.94, max(0.50, dr.width / 72.0 * 0.94))
+                    p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_img.paragraph_format.space_before = Pt(14)
+                    p_img.paragraph_format.space_after = Pt(4)
+                elif is_left_sidebar or is_right_sidebar:
+                    width_in = min(0.95, max(0.40, dr.width / 72.0 * 0.80))
                     p_img.alignment = WD_ALIGN_PARAGRAPH.LEFT if is_left_sidebar else WD_ALIGN_PARAGRAPH.RIGHT
                     p_img.paragraph_format.space_before = Pt(0.5)
                     p_img.paragraph_format.space_after = Pt(1.0)
                 else:
-                    width_in = max(0.35, min(page_content_w_in * 0.85, (dr.width / 72.0) * 0.86))
+                    width_in = max(0.35, min(avail_w_in * 0.85, (dr.width / 72.0) * 0.86))
                     max_h_in = max(0.5, (cur_h - 110.0) / 72.0 * 0.55)
                     aspect = dr.height / max(1.0, dr.width)
                     if width_in * aspect > max_h_in:
@@ -1972,42 +2474,68 @@ def _reconstruct_page_aware_docx(
                 blk = payload
                 lines = [ln for ln in blk.get("lines", []) if any(s.get("text", "").strip() for s in ln.get("spans", []))]
                 if not lines:
-                    continue
-                p = output.add_paragraph()
+                    return
                 bx0, by0, bx1, by1 = blk["bbox"]
                 blk_rect = fitz.Rect(bx0, by0, bx1, by1)
                 bg_hit = _match_bg_rect(blk_rect, bg_rects, min_overlap=0.45) if styled_colors else None
+                bg_is_dark = bool(bg_hit and bg_hit[2])
+
+                # Pre-filter invisible white-on-white spans before creating a paragraph
+                filtered_lines: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+                for ln in lines:
+                    vis_spans = [
+                        s for s in ln.get("spans", [])
+                        if s.get("text", "") and not _is_invisible_white_span(s, bg_is_dark)
+                    ]
+                    if any(str(s.get("text", "")).strip() for s in vis_spans):
+                        filtered_lines.append((ln, vis_spans))
+                if not filtered_lines:
+                    return
+
+                p = container.add_paragraph()
                 if bg_hit:
                     _apply_paragraph_shading_and_border(p, fill_hex=bg_hit[0], border_hex=bg_hit[1], pad_lr=True)
-                bg_is_dark = bool(bg_hit and bg_hit[2])
-                # Preserve horizontal alignment
                 b_center = (bx0 + bx1) * 0.5
-                if bx0 > cur_w * 0.25 and abs(b_center - cur_w * 0.5) < cur_w * 0.08 and (bx1 - bx0) < cur_w * 0.65:
+                col_center = col_x0 + col_w * 0.5
+                if col_w < cur_w * 0.36:
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                elif bx0 > cur_w * 0.55 and (bx1 - bx0) < cur_w * 0.40:
+                elif bx0 > col_x0 + col_w * 0.16 and abs(b_center - col_center) < col_w * 0.10 and (bx1 - bx0) < col_w * 0.72:
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                elif bx0 > col_x0 + col_w * 0.58 and (bx1 - bx0) < col_w * 0.40:
                     p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                elif (bx1 - bx0) > cur_w * 0.62 and len(lines) >= 3:
+                elif (bx1 - bx0) > col_w * 0.70 and len(filtered_lines) >= 3:
                     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
 
                 prev_line_end = ""
-                for l_idx, ln in enumerate(lines):
+                first_bullet_detected = False
+                for l_idx, (ln, spans_in_line) in enumerate(filtered_lines):
                     if l_idx > 0:
                         if prev_line_end.endswith("-") and len(prev_line_end) > 2:
                             pass
                         else:
                             p.add_run(" ")
-                    spans_in_line = [s for s in ln.get("spans", []) if s.get("text", "")]
                     line_sizes = [float(s.get("size", 10.0)) for s in spans_in_line if s.get("text", "").strip()]
                     line_max_sz = max(line_sizes) if line_sizes else median_pt
                     ref_y = float(spans_in_line[0].get("origin", (0, ln["bbox"][3]))[1]) if spans_in_line else ln["bbox"][3]
-                    for sp in spans_in_line:
-                        raw_txt = str(sp.get("text", ""))
+                    for s_idx, sp in enumerate(spans_in_line):
+                        raw_txt = sanitize_xml_text(sp.get("text", ""))
                         if not raw_txt:
                             continue
                         font_raw = str(sp.get("font", ""))
                         flags = int(sp.get("flags", 0))
                         sz = float(sp.get("size", 10.0))
-                        # Strip trailing hyphen for soft wrap stitch
+
+                        # Map Wingdings / ZapfDingbats / Symbol bullet glyphs BEFORE renaming the font!
+                        is_sym_font = any(h in font_raw.lower() for h in _SYMBOL_FONT_HINTS)
+                        if is_sym_font and raw_txt.strip() in _BULLET_CHAR_MAP:
+                            mapped_glyph = _BULLET_CHAR_MAP[raw_txt.strip()]
+                            raw_txt = raw_txt.replace(raw_txt.strip(), mapped_glyph)
+                            stats.bullets_fixed += 1
+                            if l_idx == 0 and s_idx == 0:
+                                first_bullet_detected = True
+                                if not raw_txt.endswith((" ", "\t")):
+                                    raw_txt = f"{raw_txt} "
+
                         r = p.add_run(raw_txt)
                         r.font.name = _map_pdf_font(font_raw)
                         r.font.size = Pt(max(6.5, min(36.0, sz)))
@@ -2022,7 +2550,6 @@ def _reconstruct_page_aware_docx(
                             rgb = _hex_from_int_color(sp.get("color"))
                             if rgb is not None:
                                 r.font.color.rgb = rgb
-                        # Baseline geometry sub/superscript restoration
                         sy = float(sp.get("origin", (0, sp["bbox"][3]))[1])
                         if sz < line_max_sz * 0.86 and len(raw_txt.strip()) <= 5:
                             if sy - ref_y > 1.0:
@@ -2037,9 +2564,87 @@ def _reconstruct_page_aware_docx(
                 if fix_formatting:
                     _normalize_run_bullets(p, stats)
                     _apply_chemical_and_hint_scripts(p, script_hints, stats)
-                p.paragraph_format.space_before = Pt(0)
-                p.paragraph_format.space_after = Pt(1.5)
-                p.paragraph_format.line_spacing = 0.98
+
+                p_txt_clean = (p.text or "").strip()
+                if first_bullet_detected or p_txt_clean.startswith(("•", "▪", "◆", "❖", "➢", "✓", "▸", "▲")):
+                    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                    p.paragraph_format.left_indent = Pt(14)
+                    p.paragraph_format.first_line_indent = Pt(-10)
+                    p.paragraph_format.space_before = Pt(1)
+                    p.paragraph_format.space_after = Pt(2.5)
+                    p.paragraph_format.line_spacing = 1.08
+                elif col_w < cur_w * 0.36:
+                    p.paragraph_format.space_before = Pt(1)
+                    p.paragraph_format.space_after = Pt(2)
+                    p.paragraph_format.line_spacing = 1.05
+                elif len(filtered_lines) >= 3:
+                    p.paragraph_format.space_before = Pt(3)
+                    p.paragraph_format.space_after = Pt(6)
+                    p.paragraph_format.line_spacing = 1.15
+                else:
+                    p.paragraph_format.space_before = Pt(2)
+                    p.paragraph_format.space_after = Pt(4)
+                    p.paragraph_format.line_spacing = 1.08
+
+        # Check for tall vertical sidebar divider (e.g. textbook left 'MODULE / Notes' margin rule)
+        v_div = _detect_vertical_divider(page) if (styled_colors and not cls_info.has_columns) else None
+        if v_div is not None:
+            div_side, div_x, div_hex, div_lw, _dy0, _dy1 = v_div
+            left_elems: list[tuple[float, int, str, Any]] = []
+            right_elems: list[tuple[float, int, str, Any]] = []
+            for elem in flow_elements:
+                _sy, _cg, ekind, epay = elem
+                if ekind in ("image", "table", "badge"):
+                    er = epay[0]
+                elif ekind == "icon_banner":
+                    er = epay[0]
+                else:
+                    er = fitz.Rect(epay["bbox"])
+                if ((er.x0 + er.x1) * 0.5) < div_x:
+                    left_elems.append(elem)
+                else:
+                    right_elems.append(elem)
+            if left_elems and right_elems:
+                left_pt = max(68.0, div_x - 36.0)
+                right_pt = max(180.0, (cur_w - 36.0) - div_x)
+                total_pt = left_pt + right_pt
+                # Scale widths so total matches page printable width cleanly
+                scale = (cur_w - 72.0) / total_pt
+                left_pt *= scale
+                right_pt *= scale
+                left_dxa = int(left_pt / 72.0 * 1440)
+                right_dxa = max(1440, int((cur_w - 72.0) / 72.0 * 1440) - left_dxa)
+
+                ltbl = output.add_table(rows=1, cols=2)
+                ltbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                ltbl.autofit = False
+                _set_table_col_widths_dxa(ltbl, [left_dxa, right_dxa])
+                div_spec = (div_hex, max(6, int(round(div_lw * 8))))
+                c_left, c_right = ltbl.rows[0].cells[0], ltbl.rows[0].cells[1]
+                _set_cell_borders_custom(c_left, right=div_spec, margins_dxa=(40, 40, 0, 70))
+                _set_cell_borders_custom(c_right, margins_dxa=(40, 40, 140, 10))
+                # Clear default empty paragraphs created with cells
+                c_left.paragraphs[0].paragraph_format.space_before = Pt(0)
+                c_left.paragraphs[0].paragraph_format.space_after = Pt(0)
+                c_left.paragraphs[0].paragraph_format.line_spacing = Pt(1)
+                c_right.paragraphs[0].paragraph_format.space_before = Pt(0)
+                c_right.paragraphs[0].paragraph_format.space_after = Pt(0)
+                c_right.paragraphs[0].paragraph_format.line_spacing = Pt(1)
+
+                left_avail_in = max(0.7, (left_pt - 10.0) / 72.0)
+                right_avail_in = max(2.5, (right_pt - 14.0) / 72.0)
+                for _sy, _cg, ekind, epay in left_elems:
+                    _render_element(c_left, ekind, epay, left_avail_in, col_x0=0.0, col_w=div_x)
+                for _sy, _cg, ekind, epay in right_elems:
+                    _render_element(c_right, ekind, epay, right_avail_in, col_x0=div_x, col_w=cur_w - div_x)
+                # Remove leading blank placeholder paragraphs inside cells
+                for cell_x in (c_left, c_right):
+                    if len(cell_x.paragraphs) > 1 and not cell_x.paragraphs[0].text.strip() and not cell_x.paragraphs[0]._p.xpath(".//w:drawing"):
+                        cell_x._tc.remove(cell_x.paragraphs[0]._p)
+                continue
+
+        for _sy, _cg, kind, payload in flow_elements:
+            _render_element(output, kind, payload, page_content_w_in, col_x0=0.0, col_w=cur_w)
 
     if fix_formatting:
         _apply_semantic_word_styles(output, stats)
@@ -2306,7 +2911,7 @@ def _convert_with_ocr(document: fitz.Document, stats: ConversionStats, ai_enhanc
                 tbl.style = "Table Grid"
                 for ri, rvals in enumerate(cv_rows):
                     for ci in range(ncols):
-                        val = rvals[ci] if ci < len(rvals) else ""
+                        val = sanitize_xml_text(rvals[ci] if ci < len(rvals) else "")
                         cell = tbl.rows[ri].cells[ci]
                         cell.text = val
                         if ri == 0 and cell.paragraphs and cell.paragraphs[0].runs:
@@ -2327,17 +2932,20 @@ def _convert_with_ocr(document: fitz.Document, stats: ConversionStats, ai_enhanc
                 stats.ai_enhanced = True
                 stats.ai_provider = provider
             for ln in raw_lines:
-                role = classify_line_role(ln, 11.0, 10.5, ln.isupper())
+                clean_ln = sanitize_xml_text(ln)
+                if not clean_ln.strip():
+                    continue
+                role = classify_line_role(clean_ln, 11.0, 10.5, clean_ln.isupper())
                 if role == "h1":
-                    h = output.add_heading(ln, level=1)
+                    h = output.add_heading(clean_ln, level=1)
                     if h.runs:
                         h.runs[0].font.color.rgb = RGBColor(13, 64, 115)
                 elif role == "h2":
-                    h = output.add_heading(ln, level=2)
+                    h = output.add_heading(clean_ln, level=2)
                     if h.runs:
                         h.runs[0].font.color.rgb = RGBColor(4, 99, 194)
                 else:
-                    p = output.add_paragraph(ln)
+                    p = output.add_paragraph(clean_ln)
                     _normalize_run_bullets(p, stats)
     stream = io.BytesIO()
     output.save(stream)
@@ -2356,7 +2964,7 @@ def _convert_fallback_blocks(document: fitz.Document, stats: ConversionStats) ->
         if page_index:
             output.add_page_break()
         for block in page.get_text("blocks"):
-            text = str(block[4]).strip()
+            text = sanitize_xml_text(block[4]).strip()
             if text:
                 p = output.add_paragraph(text)
                 _normalize_run_bullets(p, stats)

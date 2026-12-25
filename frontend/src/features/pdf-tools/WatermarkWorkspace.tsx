@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Stamp } from "lucide-react";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileUploadZone } from "../../components/workflow/FileUploadZone";
+import { OutputPreviewPanel, type PreviewTarget } from "../../components/workflow/OutputPreviewPanel";
 import { ProcessingTimeline } from "../../components/workflow/ProcessingTimeline";
 import { ResultPanel } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
@@ -27,6 +28,7 @@ export const WatermarkWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
   const [ranges, setRanges] = useState("");
 
   const [phase, setPhase] = useState<"configure" | "processing" | "result" | "error">("configure");
+  const [resultPreview, setResultPreview] = useState<PreviewTarget | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [backendPct, setBackendPct] = useState<number | null>(null);
   const [job, setJob] = useState<PdfJobStatus | null>(null);
@@ -209,17 +211,33 @@ export const WatermarkWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
               outputFilename={job.result_names?.[0] || "watermarked.pdf"}
               processedSizeBytes={job.result_bytes}
               downloadHref={job.download_url}
+              onPreview={() =>
+                setResultPreview((prev) =>
+                  prev
+                    ? null
+                    : {
+                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                        downloadUrl: job.download_url,
+                        resultNames: job.result_names,
+                        resultTypes: job.result_types,
+                        itemUrls: job.item_urls,
+                      }
+                )
+              }
               chainOptions={[{ toolId: "protect", label: "Protect PDF" }]}
               onChainToTool={async (nextTool) => {
                 if (!onChain || !job.download_url) return;
                 onChain(nextTool, await fetchResultAsFile(job.download_url, job.result_names?.[0] || "watermarked.pdf"));
               }}
               onProcessAnother={() => {
+                setResultPreview(null);
                 setFile(null);
                 setPhase("configure");
               }}
               onBackToTools={onBack}
-            />
+            >
+              <OutputPreviewPanel target={resultPreview} />
+            </ResultPanel>
           )}
           {phase === "error" && <ErrorPanel message={error} onRetry={handleApply} onBack={onBack} />}
         </>

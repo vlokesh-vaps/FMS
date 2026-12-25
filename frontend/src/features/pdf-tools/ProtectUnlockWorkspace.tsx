@@ -4,6 +4,7 @@ import { PasswordInput } from "../../components/pdf/PasswordInput";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileList } from "../../components/workflow/FileList";
 import { FileUploadZone } from "../../components/workflow/FileUploadZone";
+import { OutputPreviewPanel, type PreviewTarget } from "../../components/workflow/OutputPreviewPanel";
 import { ProcessingTimeline } from "../../components/workflow/ProcessingTimeline";
 import { ResultPanel } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
@@ -25,6 +26,7 @@ export const ProtectUnlockWorkspace: React.FC<Props> = ({ mode, initialFile, onB
   const [backendPct, setBackendPct] = useState<number | null>(null);
   const [job, setJob] = useState<PdfJobStatus | null>(null);
   const [error, setError] = useState("");
+  const [resultPreview, setResultPreview] = useState<PreviewTarget | null>(null);
 
   useEffect(() => {
     if (!file) {
@@ -169,12 +171,29 @@ export const ProtectUnlockWorkspace: React.FC<Props> = ({ mode, initialFile, onB
               outputFilename={job.result_names?.[0]}
               processedSizeBytes={job.result_bytes}
               downloadHref={job.download_url}
+              onPreview={() =>
+                setResultPreview((prev) =>
+                  prev
+                    ? null
+                    : {
+                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                        downloadUrl: job.download_url,
+                        resultNames: job.result_names,
+                        resultTypes: job.result_types,
+                        itemUrls: job.item_urls,
+                        isEncryptedPdf: mode === "protect",
+                      }
+                )
+              }
               onProcessAnother={() => {
+                setResultPreview(null);
                 setFile(null);
                 setPhase("configure");
               }}
               onBackToTools={onBack}
-            />
+            >
+              <OutputPreviewPanel target={resultPreview} />
+            </ResultPanel>
           )}
           {phase === "error" && <ErrorPanel message={error} onRetry={handleSubmit} onBack={onBack} />}
         </>

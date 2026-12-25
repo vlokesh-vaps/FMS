@@ -3,6 +3,7 @@ import { Hash } from "lucide-react";
 import { PageThumbnail } from "../../components/pdf/PageThumbnail";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileUploadZone } from "../../components/workflow/FileUploadZone";
+import { OutputPreviewPanel, type PreviewTarget } from "../../components/workflow/OutputPreviewPanel";
 import { ProcessingTimeline } from "../../components/workflow/ProcessingTimeline";
 import { ResultPanel } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
@@ -28,6 +29,7 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
   const [thumbs, setThumbs] = useState<string[]>([]);
   const [pageCount, setPageCount] = useState(0);
   const [previewIdx, setPreviewIdx] = useState(0);
+  const [resultPreview, setResultPreview] = useState<PreviewTarget | null>(null);
 
   const [position, setPosition] = useState("bottom-center");
   const [startNumber, setStartNumber] = useState(1);
@@ -305,6 +307,19 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
               outputFilename={job.result_names?.[0] || "numbered.pdf"}
               processedSizeBytes={job.result_bytes}
               downloadHref={job.download_url}
+              onPreview={() =>
+                setResultPreview((prev) =>
+                  prev
+                    ? null
+                    : {
+                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                        downloadUrl: job.download_url,
+                        resultNames: job.result_names,
+                        resultTypes: job.result_types,
+                        itemUrls: job.item_urls,
+                      }
+                )
+              }
               chainOptions={[
                 { toolId: "compress", label: "Compress PDF" },
                 { toolId: "protect", label: "Protect PDF" },
@@ -314,11 +329,14 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
                 onChain(nextTool, await fetchResultAsFile(job.download_url, job.result_names?.[0] || "numbered.pdf"));
               }}
               onProcessAnother={() => {
+                setResultPreview(null);
                 setFile(null);
                 setPhase("configure");
               }}
               onBackToTools={onBack}
-            />
+            >
+              <OutputPreviewPanel target={resultPreview} />
+            </ResultPanel>
           )}
           {phase === "error" && <ErrorPanel message={error} onRetry={handleApply} onBack={onBack} />}
         </>

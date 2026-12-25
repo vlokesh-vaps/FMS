@@ -71,18 +71,39 @@ def inspect_pdf(data: bytes, dpi: int = 96, max_pages: int = 40) -> dict[str, An
         doc.close()
 
 
-def render_pdf_page(data: bytes, page_number: int = 1, dpi: int = 150) -> dict[str, Any]:
-    """Render a single PDF page at crisp resolution for the PDF Editor / Sign canvas."""
+def render_pdf_page(
+    data: bytes,
+    page_number: int = 1,
+    dpi: int = 150,
+    password: str | None = None,
+) -> dict[str, Any]:
+    """Render a single PDF page at crisp resolution for the PDF Editor / Sign / Result preview."""
     doc = _open(data)
     try:
         if doc.needs_pass:
-            raise PdfOperationError("PDF is password-protected")
+            if not password:
+                return {
+                    "type": "pdf_encrypted",
+                    "encrypted": True,
+                    "needs_password": True,
+                    "wrong_password": False,
+                    "message": "This PDF is password-protected. Enter the password to preview it.",
+                }
+            if not doc.authenticate(password):
+                return {
+                    "type": "pdf_encrypted",
+                    "encrypted": True,
+                    "needs_password": True,
+                    "wrong_password": True,
+                    "message": "Incorrect password. Please try again to preview this PDF.",
+                }
         idx = max(0, min(page_number - 1, len(doc) - 1))
         page = doc[idx]
         scale = max(0.5, min(dpi / 72.0, 3.0))
         pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
         b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
         return {
+            "type": "pdf",
             "page": idx + 1,
             "page_count": len(doc),
             "width": round(page.rect.width, 2),

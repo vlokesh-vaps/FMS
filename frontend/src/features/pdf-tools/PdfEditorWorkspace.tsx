@@ -1054,9 +1054,15 @@ export const PdfEditorWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
               return;
             }
             if (!resultPreviewUrl) {
-              const res = await fetch(job.download_url!);
-              const blob = await res.blob();
-              setResultPreviewUrl(URL.createObjectURL(blob));
+              try {
+                const res = await fetch(job.download_url!);
+                if (!res.ok) throw new Error("Could not load edited PDF preview.");
+                const blob = await res.blob();
+                setResultPreviewUrl(URL.createObjectURL(blob));
+              } catch (err: any) {
+                setError(err?.message || "Could not load edited PDF preview.");
+                return;
+              }
             }
             setResultPreviewMode("pdf");
           }}

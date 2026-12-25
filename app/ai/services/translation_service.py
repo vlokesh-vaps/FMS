@@ -10,6 +10,7 @@ from deep_translator import GoogleTranslator
 from docx import Document as DocxDocument
 
 from ..config import AISettings, get_ai_settings
+from ...validation import sanitize_xml_text
 
 SUPPORTED_INDIAN_LANGUAGES: dict[str, str] = {
     "hi": "Hindi",
@@ -138,22 +139,23 @@ def translate_docx_bytes(
         translated_all = _translate_azure_batch(all_texts, src, target, cfg)
         p_count = len(para_nodes)
         for node, orig, trans in zip(para_nodes, all_texts[:p_count], translated_all[:p_count]):
-            node.text = trans
+            clean_trans = sanitize_xml_text(trans)
+            node.text = clean_trans
             if len(preview) < 8:
-                preview.append({"original": orig[:240], "translated": trans[:240]})
+                preview.append({"original": orig[:240], "translated": clean_trans[:240]})
         for cell, trans in zip(cell_nodes, translated_all[p_count:]):
-            cell.text = trans
+            cell.text = sanitize_xml_text(trans)
         provider_label = f"azure-translator:{cfg.azure_translator_region}"
     else:
         translator = GoogleTranslator(source=src, target=target)
         for node in para_nodes:
             orig = node.text.strip()
-            trans = _translate_google_chunked(orig, translator)
-            node.text = trans
+            clean_trans = sanitize_xml_text(_translate_google_chunked(orig, translator))
+            node.text = clean_trans
             if len(preview) < 8:
-                preview.append({"original": orig[:240], "translated": trans[:240]})
+                preview.append({"original": orig[:240], "translated": clean_trans[:240]})
         for cell in cell_nodes:
-            cell.text = _translate_google_chunked(cell.text.strip(), translator)
+            cell.text = sanitize_xml_text(_translate_google_chunked(cell.text.strip(), translator))
         provider_label = "google-translator"
 
     out = io.BytesIO()

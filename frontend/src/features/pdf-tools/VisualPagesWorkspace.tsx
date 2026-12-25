@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, FilePlus, Layers, RotateCw, Scissors } from "luc
 import { PageThumbnail } from "../../components/pdf/PageThumbnail";
 import { ErrorPanel } from "../../components/workflow/ErrorPanel";
 import { FileUploadZone } from "../../components/workflow/FileUploadZone";
+import { OutputPreviewPanel, type PreviewTarget } from "../../components/workflow/OutputPreviewPanel";
 import { ProcessingTimeline } from "../../components/workflow/ProcessingTimeline";
 import { ResultPanel } from "../../components/workflow/ResultPanel";
 import { ToolWorkspaceShell } from "../../components/workflow/ToolWorkspaceShell";
@@ -25,6 +26,7 @@ export const VisualPagesWorkspace: React.FC<Props> = ({ mode, initialFile, onBac
   const [file, setFile] = useState<File | null>(initialFile || null);
   const [pages, setPages] = useState<OrgPage[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [resultPreview, setResultPreview] = useState<PreviewTarget | null>(null);
 
   // Split options
   const [splitType, setSplitType] = useState<"selected" | "ranges" | "every">("selected");
@@ -314,17 +316,33 @@ export const VisualPagesWorkspace: React.FC<Props> = ({ mode, initialFile, onBac
               processedSizeBytes={job.result_bytes}
               downloadHref={job.download_url}
               itemUrls={job.item_urls.map((u, i) => ({ url: u, name: job.result_names[i] || `part-${i + 1}.pdf` }))}
+              onPreview={() =>
+                setResultPreview((prev) =>
+                  prev
+                    ? null
+                    : {
+                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                        downloadUrl: job.download_url,
+                        resultNames: job.result_names,
+                        resultTypes: job.result_types,
+                        itemUrls: job.item_urls,
+                      }
+                )
+              }
               chainOptions={job.result_count === 1 ? [{ toolId: "compress", label: "Compress PDF" }, { toolId: "page-numbers", label: "Page Numbers" }] : undefined}
               onChainToTool={async (nextTool) => {
                 if (!onChain || !job.download_url) return;
                 onChain(nextTool, await fetchResultAsFile(job.download_url, job.result_names?.[0] || "output.pdf"));
               }}
               onProcessAnother={() => {
+                setResultPreview(null);
                 setFile(null);
                 setPhase("configure");
               }}
               onBackToTools={onBack}
-            />
+            >
+              <OutputPreviewPanel target={resultPreview} />
+            </ResultPanel>
           )}
           {phase === "error" && <ErrorPanel message={error} onRetry={handleRun} onBack={onBack} />}
         </>

@@ -25,7 +25,13 @@ from .ai.router import ai_router
 from .ai.utils.temp_storage import cleanup_expired_temp_dirs
 from .batch import BatchManager
 from .config import get_settings
-from .conversions_advanced import render_pptx_preview, render_xlsx_preview
+from .conversions_advanced import (
+    render_image_preview,
+    render_pptx_preview,
+    render_text_preview,
+    render_xlsx_preview,
+    render_zip_preview,
+)
 from .jobs import JobStore
 from .monitoring import get_monitor
 from .orchestrator import get_orchestrator
@@ -1014,6 +1020,43 @@ async def download_batch_item_result(
     )
 
 
+async def _build_result_preview(
+    raw: bytes,
+    filename: str,
+    media_type: str = "",
+    *,
+    page: int = 1,
+    dpi: int = 150,
+    password: str | None = None,
+) -> dict:
+    """Build a structured preview payload for any PDF tool output format."""
+    name = (filename or "").lower()
+    mime = (media_type or "").lower()
+    if name.endswith(".docx") or "wordprocessingml" in mime:
+        res = await asyncio.to_thread(render_docx_preview, raw)
+        return {"type": "docx", **res}
+    if name.endswith(".xlsx") or "spreadsheetml" in mime:
+        res = await asyncio.to_thread(render_xlsx_preview, raw)
+        return {"type": "xlsx", **res}
+    if name.endswith(".pptx") or "presentationml" in mime:
+        res = await asyncio.to_thread(render_pptx_preview, raw)
+        return {"type": "pptx", **res}
+    if name.endswith(".pdf") or mime == "application/pdf":
+        return await asyncio.to_thread(render_pdf_page, raw, page, dpi, password)
+    if (
+        mime.startswith("image/")
+        or name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"))
+    ):
+        return await asyncio.to_thread(render_image_preview, raw, filename, media_type)
+    if name.endswith(".zip") or mime == "application/zip":
+        return await asyncio.to_thread(render_zip_preview, raw)
+    if name.endswith(".json") or mime == "application/json":
+        return await asyncio.to_thread(render_text_preview, raw, is_json=True)
+    if name.endswith((".txt", ".csv", ".md", ".log")) or mime.startswith("text/"):
+        return await asyncio.to_thread(render_text_preview, raw, is_json=False)
+    raise HTTPException(400, f"Preview is not supported for '{filename or media_type}'")
+
+
 @app.get("/api/v1/batches/{batch_id}/items/{task_id}/preview")
 async def preview_batch_item_result(
     batch_id: str,
@@ -1021,6 +1064,8 @@ async def preview_batch_item_result(
     request: Request,
     page: int = 1,
     dpi: int = 150,
+    index: int = 0,
+    password: str | None = None,
     dt: str | None = None,
 ):
     batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
@@ -1031,18 +1076,12 @@ async def preview_batch_item_result(
     item = next((it for it in batch.items if it.task_id == task_id), None)
     if not item or item.status != "completed" or not item.result_keys:
         raise HTTPException(404, "Completed batch item output not found")
-    with storage.open(item.result_keys[0]) as stream:
+    idx = max(0, min(index, len(item.result_keys) - 1))
+    with storage.open(item.result_keys[idx]) as stream:
         raw = stream.read()
-    name = (item.result_names[0] if item.result_names else "").lower()
-    if name.endswith(".docx"):
-        return await asyncio.to_thread(render_docx_preview, raw)
-    if name.endswith(".xlsx"):
-        return await asyncio.to_thread(render_xlsx_preview, raw)
-    if name.endswith(".pptx"):
-        return await asyncio.to_thread(render_pptx_preview, raw)
-    if name.endswith(".pdf"):
-        return await asyncio.to_thread(render_pdf_page, raw, page, dpi)
-    raise HTTPException(400, "Preview is only supported for PDF, DOCX, XLSX, and PPTX results")
+    name = item.result_names[idx] if idx < len(item.result_names) else ""
+    mtype = item.result_types[idx] if idx < len(item.result_types) else ""
+    return await _build_result_preview(raw, name, mtype, page=page, dpi=dpi, password=password)
 
 
 @app.delete("/api/v1/batches/{batch_id}", status_code=204)
@@ -1107,22 +1146,22 @@ async def get_result_item(job_id: str, index: int):
 
 
 @app.get("/api/v1/jobs/{job_id}/preview")
-async def preview_job_result(job_id: str, page: int = 1, dpi: int = 150):
+async def preview_job_result(
+    job_id: str,
+    page: int = 1,
+    dpi: int = 150,
+    index: int = 0,
+    password: str | None = None,
+):
     job = jobs.get(job_id)
     if not job or job.status != "completed" or not job.result_keys:
         raise HTTPException(404, "Completed job result not found")
-    with storage.open(job.result_keys[0]) as stream:
+    idx = max(0, min(index, len(job.result_keys) - 1))
+    with storage.open(job.result_keys[idx]) as stream:
         raw = stream.read()
-    name = (job.result_names[0] if job.result_names else "").lower()
-    if name.endswith(".docx"):
-        return await asyncio.to_thread(render_docx_preview, raw)
-    if name.endswith(".xlsx"):
-        return await asyncio.to_thread(render_xlsx_preview, raw)
-    if name.endswith(".pptx"):
-        return await asyncio.to_thread(render_pptx_preview, raw)
-    if name.endswith(".pdf"):
-        return await asyncio.to_thread(render_pdf_page, raw, page, dpi)
-    raise HTTPException(400, "Preview is only supported for PDF, DOCX, XLSX, and PPTX results")
+    name = job.result_names[idx] if idx < len(job.result_names) else ""
+    mtype = job.result_types[idx] if idx < len(job.result_types) else ""
+    return await _build_result_preview(raw, name, mtype, page=page, dpi=dpi, password=password)
 
 
 def _require_monitor_auth(

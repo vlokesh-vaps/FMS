@@ -628,8 +628,11 @@ def pptx_to_pdf_advanced(
 # 4. PDF -> Excel (XLSX) Advanced
 # ---------------------------------------------------------------------------
 
+from .validation import sanitize_sheet_title, sanitize_xml_text
+
+
 def _coerce_excel_value(val: str) -> Any:
-    s = val.strip()
+    s = sanitize_xml_text(val).strip()
     if not s:
         return ""
     if re.fullmatch(r"-?\d+", s):
@@ -792,7 +795,7 @@ def pdf_to_xlsx_advanced(
                             if cols:
                                 extracted_rows.append(cols)
 
-            sheet_title = f"Page {page_index + 1}"
+            sheet_title = sanitize_sheet_title(f"Page {page_index + 1}")
             if ai_enhance and extracted_rows:
                 from .ai_conversion_enhancer import ai_structure_table_and_sheet_name
 
@@ -800,10 +803,11 @@ def pdf_to_xlsx_advanced(
                     extracted_rows, page_index + 1
                 )
                 if not merge_sheets:
-                    candidate = suggested_title
+                    base_title = sanitize_sheet_title(suggested_title, fallback=f"Page {page_index + 1}")
+                    candidate = base_title
                     suffix = 2
                     while candidate in used_titles:
-                        candidate = f"{suggested_title[:24]}_{suffix}"
+                        candidate = sanitize_sheet_title(f"{base_title[:24]}_{suffix}", fallback=f"Page_{suffix}")
                         suffix += 1
                     sheet_title = candidate
                     used_titles.add(sheet_title)
@@ -978,7 +982,7 @@ def pdf_to_pptx_advanced(
                         )
                         for ri, row in enumerate(t_rows):
                             for ci in range(ncols):
-                                val = str(row[ci] or "").strip() if ci < len(row) else ""
+                                val = sanitize_xml_text(row[ci] or "").strip() if ci < len(row) else ""
                                 cell = shape.table.cell(ri, ci)
                                 cell.text = val
                                 for p in cell.text_frame.paragraphs:
@@ -1021,7 +1025,7 @@ def pdf_to_pptx_advanced(
                 )
                 tf = tb.text_frame
                 tf.word_wrap = True
-                tf.text = full_txt
+                tf.text = sanitize_xml_text(full_txt)
                 scaled_pt = max(8.0, min(max_fs * (7.5 * 72.0 / ph), 34.0))
                 for p in tf.paragraphs:
                     for r in p.runs:
@@ -1046,14 +1050,15 @@ def pdf_to_pptx_advanced(
                         tf = tb.text_frame
                         tf.word_wrap = True
                         p_title = tf.paragraphs[0]
-                        p_title.text = s_title
+                        p_title.text = sanitize_xml_text(s_title)
                         for r in p_title.runs:
                             r.font.size = Pt(22)
                             r.font.bold = True
                             r.font.color.rgb = RGBColor(13, 64, 115)
                         for b in s_bullets:
                             bp = tf.add_paragraph()
-                            bp.text = f"• {b}" if not b.startswith("•") else b
+                            clean_b = sanitize_xml_text(b)
+                            bp.text = f"• {clean_b}" if not clean_b.startswith("•") else clean_b
                             for r in bp.runs:
                                 r.font.size = Pt(14)
                                 r.font.color.rgb = RGBColor(30, 41, 59)
@@ -1061,7 +1066,7 @@ def pdf_to_pptx_advanced(
                         tb = slide.shapes.add_textbox(Inches(0.6), Inches(0.6), Inches(12.1), Inches(6.2))
                         tf = tb.text_frame
                         tf.word_wrap = True
-                        tf.text = ocr_txt.strip()
+                        tf.text = sanitize_xml_text(ocr_txt).strip()
                         for p in tf.paragraphs:
                             for r in p.runs:
                                 r.font.size = Pt(14)
@@ -1465,3 +1470,91 @@ def pdf_to_pdfa_advanced(
             **verification,
         },
     )
+
+
+def render_image_preview(data: bytes, filename: str = "image.png", media_type: str = "image/png") -> dict[str, Any]:
+    """Return a structured base64 preview payload for image outputs."""
+    import base64
+    from PIL import Image
+
+    mime = media_type if (media_type or "").startswith("image/") else "image/png"
+    ext = Path(filename or "").suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        mime = "image/jpeg"
+    elif ext == ".webp":
+        mime = "image/webp"
+    elif ext == ".png":
+        mime = "image/png"
+    width = 0
+    height = 0
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+    except Exception:
+        pass
+    b64 = base64.b64encode(data).decode("ascii")
+    return {
+        "type": "image",
+        "filename": filename,
+        "width": width,
+        "height": height,
+        "image": f"data:{mime};base64,{b64}",
+    }
+
+
+def render_zip_preview(data: bytes, max_items: int = 24) -> dict[str, Any]:
+    """Inspect a ZIP archive and return file metadata plus thumbnails for embedded images."""
+    import base64
+    import zipfile
+
+    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+    entries: list[dict[str, Any]] = []
+    images: list[dict[str, str]] = []
+    total_count = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        total_count = len(infos)
+        for info in infos[:max_items]:
+            ext = Path(info.filename).suffix.lower()
+            entry: dict[str, Any] = {
+                "name": info.filename,
+                "size_bytes": info.file_size,
+                "is_image": ext in img_exts,
+            }
+            entries.append(entry)
+            if ext in img_exts and info.file_size <= 8 * 1024 * 1024 and len(images) < max_items:
+                try:
+                    raw_img = zf.read(info.filename)
+                    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+                    b64 = base64.b64encode(raw_img).decode("ascii")
+                    images.append({"name": info.filename, "data_uri": f"data:{mime};base64,{b64}"})
+                except Exception:
+                    continue
+    return {
+        "type": "zip",
+        "total_items": total_count,
+        "truncated": total_count > max_items,
+        "entries": entries,
+        "images": images,
+    }
+
+
+def render_text_preview(data: bytes, *, is_json: bool = False, max_chars: int = 60000) -> dict[str, Any]:
+    """Return a UTF-8 text or pretty-formatted JSON preview payload."""
+    import json
+
+    raw_text = data.decode("utf-8", errors="replace")
+    if is_json:
+        try:
+            parsed = json.loads(raw_text)
+            raw_text = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+    total_chars = len(raw_text)
+    truncated = total_chars > max_chars
+    return {
+        "type": "json" if is_json else "text",
+        "content": raw_text[:max_chars],
+        "total_chars": total_chars,
+        "truncated": truncated,
+    }
