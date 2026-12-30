@@ -605,6 +605,10 @@ def watermark(
 
         for idx in pages:
             page = document[idx]
+            try:
+                page.wrap_contents()
+            except Exception:
+                pass
             rect = page.rect
             if img_bytes:
                 w = rect.width * 0.35
@@ -620,22 +624,26 @@ def watermark(
                     box = fitz.Rect(rect.width - w - 36, rect.height - h - 36, rect.width - 36, rect.height - 36)
                 else:
                     box = fitz.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
-                page.insert_image(box, stream=img_bytes, overlay=True)
+                page.insert_image(box, stream=img_bytes, keep_proportion=True, overlay=True)
             else:
                 shape = page.new_shape()
                 fs = max(12, min(int(font_size), 96))
+                text_w = fitz.get_text_length(text, fontname="helv", fontsize=fs)
                 cx, cy = rect.width / 2, rect.height / 2
+                pad_x = 40.0
+                pad_y = 48.0
                 if position == "top-left":
-                    anchor = fitz.Point(48, 72)
+                    anchor = fitz.Point(pad_x, pad_y + fs)
                 elif position == "top-right":
-                    anchor = fitz.Point(rect.width - 180, 72)
+                    anchor = fitz.Point(max(pad_x, rect.width - pad_x - text_w), pad_y + fs)
                 elif position == "bottom-left":
-                    anchor = fitz.Point(48, rect.height - 48)
+                    anchor = fitz.Point(pad_x, rect.height - pad_y)
                 elif position == "bottom-right":
-                    anchor = fitz.Point(rect.width - 180, rect.height - 48)
+                    anchor = fitz.Point(max(pad_x, rect.width - pad_x - text_w), rect.height - pad_y)
                 else:
-                    anchor = fitz.Point(cx - (len(text) * fs * 0.25), cy)
-                morph = (anchor, fitz.Matrix(rotation)) if rotation else None
+                    anchor = fitz.Point(cx - (text_w / 2.0), cy)
+                pivot = fitz.Point(anchor.x + text_w / 2.0, anchor.y - fs * 0.35)
+                morph = (pivot, fitz.Matrix(-rotation)) if rotation else None
                 shape.insert_text(
                     anchor,
                     text,
@@ -644,7 +652,7 @@ def watermark(
                     fill_opacity=alpha,
                     morph=morph,
                 )
-                shape.commit()
+                shape.commit(overlay=True)
         return PdfResult(document.tobytes(garbage=4, deflate=True), "watermarked.pdf")
     finally:
         document.close()
@@ -672,11 +680,19 @@ def page_numbers(
         if page_ranges:
             selected = set(parse_page_ranges(page_ranges, total))
         else:
-            s_idx = max(0, start_page - 1)
-            e_idx = min(total - 1, (end_page - 1) if end_page else (total - 1))
+            s_idx = max(0, int(start_page) - 1)
+            e_idx = min(total - 1, (int(end_page) - 1) if (end_page is not None and int(end_page) > 0) else (total - 1))
+            if s_idx > e_idx:
+                raise PdfOperationError(
+                    f"Page range ({start_page}-{end_page or total}) is outside this document's pages (1-{total})."
+                )
             selected = set(range(s_idx, e_idx + 1))
         if skip_first:
             selected.discard(0)
+        if not selected:
+            raise PdfOperationError(
+                f"No pages selected to number (document has {total} page(s))."
+            )
 
         font_map = {"helv": "helv", "times": "tiro", "cour": "cour"}
         fontname = font_map.get(font_family, "helv")
@@ -689,6 +705,10 @@ def page_numbers(
             if idx not in selected:
                 continue
             page = document[idx]
+            try:
+                page.wrap_contents()
+            except Exception:
+                pass
             if number_format == "01":
                 label = f"{num:02d}"
             elif number_format == "page_x":
@@ -699,7 +719,7 @@ def page_numbers(
                 label = str(num)
 
             rect = page.rect
-            text_w = len(label) * fs * 0.52
+            text_w = fitz.get_text_length(label, fontname=fontname, fontsize=fs)
             if "left" in position:
                 x = float(margin_x)
             elif "right" in position:
@@ -712,9 +732,15 @@ def page_numbers(
             else:
                 y = rect.height - float(margin_y)
 
-            shape = page.new_shape()
-            shape.insert_text((x, y), label, fontsize=fs, fontname=fontname, color=rgb, fill_opacity=alpha)
-            shape.commit()
+            page.insert_text(
+                (x, y),
+                label,
+                fontsize=fs,
+                fontname=fontname,
+                color=rgb,
+                fill_opacity=alpha,
+                overlay=True,
+            )
             num += 1
 
         return PdfResult(document.tobytes(garbage=4, deflate=True), "numbered.pdf")

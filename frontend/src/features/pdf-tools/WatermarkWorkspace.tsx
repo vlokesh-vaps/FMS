@@ -49,8 +49,23 @@ export const WatermarkWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
     r.readAsDataURL(f);
   };
 
+  const canApply =
+    Boolean(file) &&
+    phase !== "processing" &&
+    (wmType === "text" ? text.trim().length > 0 : Boolean(wmImage));
+
   const handleApply = async () => {
     if (!file) return;
+    if (wmType === "text" && !text.trim()) {
+      setError("Please enter watermark text before applying.");
+      setPhase("error");
+      return;
+    }
+    if (wmType === "image" && !wmImage) {
+      setError("Please upload a watermark image (PNG or JPG) before applying.");
+      setPhase("error");
+      return;
+    }
     setPhase("processing");
     setUploadPct(0);
     setBackendPct(null);
@@ -152,7 +167,17 @@ export const WatermarkWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
               </div>
             </>
           ) : (
-            <input type="file" accept="image/png,image/jpeg" onChange={handleImageSelect} className="block w-full text-xs" />
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium">
+                Watermark Image (PNG / JPG)
+                <input type="file" accept="image/png,image/jpeg" onChange={handleImageSelect} className="mt-1 block w-full text-xs" />
+              </label>
+              {!wmImage && (
+                <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Upload a PNG or JPG image to enable the Add Watermark button.
+                </p>
+              )}
+            </div>
           )}
 
           <label className="block text-xs font-medium">
@@ -183,9 +208,9 @@ export const WatermarkWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
 
           <button
             type="button"
-            disabled={!file || phase === "processing"}
+            disabled={!canApply}
             onClick={handleApply}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Stamp className="h-4 w-4" /> Add Watermark
           </button>

@@ -879,15 +879,20 @@ def render_xlsx_preview(xlsx_bytes: bytes, max_rows: int = 40) -> dict[str, Any]
     from openpyxl import load_workbook
 
     wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
-    sheets = []
-    for ws in wb.worksheets[:10]:
-        rows = []
-        for idx, r in enumerate(ws.iter_rows(values_only=True)):
-            if idx >= max_rows:
-                break
-            rows.append(["" if c is None else str(c)[:80] for c in r[:16]])
-        sheets.append({"title": ws.title, "rows": rows})
-    return {"sheet_count": len(wb.worksheets), "sheets": sheets}
+    try:
+        sheets = []
+        for ws in wb.worksheets[:10]:
+            rows = []
+            for idx, r in enumerate(ws.iter_rows(values_only=True)):
+                if idx >= max_rows:
+                    break
+                vals = ["" if c is None else str(c)[:80] for c in r[:16]]
+                if any(v.strip() for v in vals):
+                    rows.append(vals)
+            sheets.append({"title": ws.title, "rows": rows})
+        return {"sheet_count": len(wb.worksheets), "sheets": sheets}
+    finally:
+        wb.close()
 
 
 # ---------------------------------------------------------------------------

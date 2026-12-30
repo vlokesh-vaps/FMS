@@ -1054,15 +1054,10 @@ export const PdfEditorWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
               return;
             }
             if (!resultPreviewUrl) {
-              try {
-                const res = await fetch(job.download_url!);
-                if (!res.ok) throw new Error("Could not load edited PDF preview.");
-                const blob = await res.blob();
-                setResultPreviewUrl(URL.createObjectURL(blob));
-              } catch (err: any) {
-                setError(err?.message || "Could not load edited PDF preview.");
-                return;
-              }
+              const directUrl = job.item_urls?.[0] || job.download_url!;
+              const inlineUrl = new URL(directUrl, window.location.origin);
+              inlineUrl.searchParams.set("inline", "1");
+              setResultPreviewUrl(`${inlineUrl.pathname}${inlineUrl.search}`);
             }
             setResultPreviewMode("pdf");
           }}
@@ -1076,7 +1071,6 @@ export const PdfEditorWorkspace: React.FC<Props> = ({ initialFile, onBack, onCha
             onChain(nextTool, nextFile);
           }}
           onProcessAnother={() => {
-            if (resultPreviewUrl) URL.revokeObjectURL(resultPreviewUrl);
             setResultPreviewUrl(null);
             setResultPageCompare(null);
             setResultPreviewMode(null);

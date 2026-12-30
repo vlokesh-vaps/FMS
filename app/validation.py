@@ -174,7 +174,7 @@ def validate_conversion_settings(tool: str, options: dict[str, Any]) -> None:
             raise ValueError("PDF/A level must be 1b, 2b, or 3b")
     if tool == "pdf-to-word":
         mode = str(options.get("conversion_mode", "advanced") or "advanced").lower()
-        if mode not in {"advanced", "layout", "editable", "ocr"}:
+        if mode not in {"advanced", "layout", "editable", "ocr", "visual", "visual_replica"}:
             raise ValueError("Invalid PDF to Word conversion mode")
 
 

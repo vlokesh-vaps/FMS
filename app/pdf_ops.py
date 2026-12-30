@@ -123,20 +123,34 @@ def rotate(
         document.close()
 
 
-def compress(data: bytes, quality: str = "recommended") -> PdfResult:
+def compress(
+    data: bytes,
+    quality: str = "recommended",
+    target_dpi: int | None = None,
+    jpeg_quality: int | None = None,
+    strip_streams: bool = True,
+) -> PdfResult:
     if quality not in {"low", "recommended", "high"}:
         raise PdfOperationError("Unknown compression profile")
     document = _open(data)
     try:
-        if quality in {"recommended", "high"}:
-            # Downsample oversized embedded images safely for real size reduction
-            target_dpi = 96 if quality == "high" else 144
-            jpeg_quality = 55 if quality == "high" else 75
+        if target_dpi is not None or jpeg_quality is not None:
+            dpi = max(48, min(int(target_dpi or 144), 300))
+            jq = max(20, min(int(jpeg_quality or 75), 98))
             try:
-                document.rewrite_images(dpi_threshold=target_dpi + 20, dpi_target=target_dpi, quality=jpeg_quality)
+                document.rewrite_images(dpi_threshold=dpi + 20, dpi_target=dpi, quality=jq)
             except Exception:
                 pass
-        return PdfResult(document.tobytes(garbage=4, deflate=True, clean=True), "compressed.pdf")
+        elif quality in {"recommended", "high"}:
+            # Downsample oversized embedded images safely for real size reduction
+            dpi = 96 if quality == "high" else 144
+            jq = 55 if quality == "high" else 75
+            try:
+                document.rewrite_images(dpi_threshold=dpi + 20, dpi_target=dpi, quality=jq)
+            except Exception:
+                pass
+        garbage_level = 4 if strip_streams else 2
+        return PdfResult(document.tobytes(garbage=garbage_level, deflate=True, clean=strip_streams), "compressed.pdf")
     finally:
         document.close()
 

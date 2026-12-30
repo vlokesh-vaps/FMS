@@ -7,7 +7,6 @@ import {
   Download,
   Eye,
   FileArchive,
-  FileSpreadsheet,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -51,6 +50,19 @@ function statusPillClass(status: string): string {
   }
 }
 
+function formatExpiryTime(value: string | number | null | undefined): string {
+  if (!value) return "—";
+  const date =
+    typeof value === "number"
+      ? new Date(value > 1e12 ? value : value * 1000)
+      : new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function isPreviewable(item: BatchItemStatus): boolean {
   if (item.status !== "completed") return false;
   const name = (item.result_names?.[0] || "").toLowerCase();
@@ -60,6 +72,15 @@ function isPreviewable(item: BatchItemStatus): boolean {
     name.endsWith(".docx") ||
     name.endsWith(".xlsx") ||
     name.endsWith(".pptx") ||
+    name.endsWith(".zip") ||
+    name.endsWith(".txt") ||
+    name.endsWith(".csv") ||
+    name.endsWith(".md") ||
+    name.endsWith(".json") ||
+    name.endsWith(".jpg") ||
+    name.endsWith(".jpeg") ||
+    name.endsWith(".png") ||
+    name.endsWith(".webp") ||
     mime.startsWith("image/")
   );
 }
@@ -76,10 +97,7 @@ export const BatchQueuePanel: React.FC<BatchQueuePanelProps> = ({
 }) => {
   const [copiedLink, setCopiedLink] = useState(false);
   const isTerminal = ["completed", "partial", "failed", "cancelled"].includes(batch.status);
-  const expiresLabel = new Date(batch.expires_at * 1000).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const expiresLabel = formatExpiryTime(batch.expires_at);
 
   const handleCopyLink = async () => {
     try {
@@ -154,20 +172,11 @@ export const BatchQueuePanel: React.FC<BatchQueuePanelProps> = ({
           {batch.zip_download_url && batch.completed_files > 0 && (
             <a
               href={batch.zip_download_url}
+              download={`fms-batch-${batch.batch_id.slice(0, 8)}.zip`}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0463c2] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-[#0d4073]"
             >
               <FileArchive className="h-3.5 w-3.5" />
               Download All ZIP ({batch.completed_files})
-            </a>
-          )}
-
-          {batch.report_download_url && isTerminal && (
-            <a
-              href={batch.report_download_url}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0463c2] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5 text-[#0463c2]" />
-              Report (CSV)
             </a>
           )}
 
@@ -308,6 +317,7 @@ export const BatchQueuePanel: React.FC<BatchQueuePanelProps> = ({
                 {item.status === "completed" && item.download_url && (
                   <a
                     href={item.download_url}
+                    download={item.result_names?.[0] || undefined}
                     className="inline-flex items-center gap-1 rounded-lg bg-[#0463c2] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0d4073]"
                   >
                     <Download className="h-3 w-3" />

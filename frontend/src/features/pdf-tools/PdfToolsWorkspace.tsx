@@ -72,7 +72,6 @@ const PDF_TOOLS: PdfToolDef[] = [
   { id: "merge", category: "Organize", name: "Merge PDF", description: "Combine multiple PDFs in the exact order you choose.", actionLabel: "Merge PDFs", multiple: true, minFiles: 2, accept: "application/pdf", formatsLabel: "PDF", icon: Combine, accent: "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400" },
   { id: "split", category: "Organize", name: "Split PDF", description: "Extract selected pages, split by ranges, or every page.", actionLabel: "Split PDF", accept: "application/pdf", formatsLabel: "PDF", icon: Scissors, accent: "bg-orange-50 text-orange-600 dark:bg-orange-950/60 dark:text-orange-400" },
   { id: "organize", category: "Organize", name: "Organize PDF", description: "Reorder, rotate, duplicate, delete, or add blank pages.", actionLabel: "Save Organized PDF", accept: "application/pdf", formatsLabel: "PDF", icon: Layers, accent: "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400" },
-  { id: "rotate", category: "Organize", name: "Rotate PDF", description: "Rotate individual pages, selected pages, or all pages.", actionLabel: "Rotate PDF", accept: "application/pdf", formatsLabel: "PDF", icon: RotateCw, accent: "bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-400" },
   { id: "compress", category: "Optimize", name: "Compress PDF", description: "Reduce PDF size with real size-reduction reporting.", actionLabel: "Compress PDF", accept: "application/pdf", formatsLabel: "PDF", icon: Minimize2, accent: "bg-violet-50 text-violet-600 dark:bg-violet-950/60 dark:text-violet-400" },
   { id: "pdf-to-word", category: "Convert", name: "PDF to Word", description: "Convert PDF to DOCX with diagrams, tables, or OCR.", actionLabel: "Convert to Word", multiple: true, accept: "application/pdf", formatsLabel: "PDF (Batch)", icon: FileText, accent: "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400" },
   { id: "pdf-to-excel", category: "Convert", name: "PDF to Excel", description: "Extract PDF tables to structured XLSX sheets or OCR.", actionLabel: "Convert to Excel", multiple: true, accept: "application/pdf", formatsLabel: "PDF (Batch)", icon: FileSpreadsheet, accent: "bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400" },
@@ -151,6 +150,9 @@ export const PdfToolsWorkspace: React.FC = () => {
 
   // Tool-specific settings
   const [quality, setQuality] = useState("recommended");
+  const [compressDpi, setCompressDpi] = useState(144);
+  const [compressJpegQuality, setCompressJpegQuality] = useState(75);
+  const [compressStripStreams, setCompressStripStreams] = useState(true);
   const [useOcr, setUseOcr] = useState(false);
   const [autoOcr, setAutoOcr] = useState(true);
   const [conversionMode, setConversionMode] = useState<"advanced" | "visual_replica" | "editable">("advanced");
@@ -346,7 +348,27 @@ export const PdfToolsWorkspace: React.FC = () => {
     }
   }
 
+  const clearActiveRun = () => {
+    const prevBatch = activeBatch;
+    if (prevBatch && !TERMINAL_BATCH_STATES.has(prevBatch.status)) {
+      cancelBatch(prevBatch.batch_id).catch(() => {});
+    }
+    cancelledRef.current = true;
+    stopBatchPolling();
+    syncBatchQueryParam(null);
+    setPhase("configure");
+    setUploadPct(null);
+    setBackendPct(null);
+    setErrorMsg("");
+    setJob(null);
+    setActiveBatch(null);
+    clearPreviews();
+  };
+
   const handleReorder = (from: number, to: number) => {
+    if (activeBatch || job || phase !== "configure") {
+      clearActiveRun();
+    }
     setFiles((prev) => {
       const next = [...prev];
       const [moved] = next.splice(from, 1);
@@ -383,7 +405,14 @@ export const PdfToolsWorkspace: React.FC = () => {
       if (!isHtmlUrlOrCode) {
         files.forEach((f) => form.append("files", f));
       }
-      if (selectedTool.id === "compress") form.append("quality", quality);
+      if (selectedTool.id === "compress") {
+        form.append("quality", quality);
+        if (settingsMode === "advanced") {
+          form.append("target_dpi", String(compressDpi));
+          form.append("jpeg_quality", String(compressJpegQuality));
+          form.append("strip_streams", String(compressStripStreams));
+        }
+      }
       if (selectedTool.id === "pdf-to-word") {
         form.append("use_ocr", String(useOcr));
         form.append("auto_ocr", String(autoOcr));
@@ -692,11 +721,17 @@ export const PdfToolsWorkspace: React.FC = () => {
               allowAddMore={Boolean(selectedTool.multiple)}
               allowReorder={selectedTool.id === "merge" || selectedTool.id === "images-to-pdf"}
               onAddMore={(more) => {
+                if (activeBatch || job || phase !== "configure") {
+                  clearActiveRun();
+                }
                 setFiles((prev) => [...prev, ...more]);
                 setImgRotations((prev) => [...prev, ...more.map(() => 0)]);
               }}
               onReorder={handleReorder}
               onRemove={(idx) => {
+                if (activeBatch || job || phase !== "configure") {
+                  clearActiveRun();
+                }
                 setFiles((prev) => prev.filter((_, i) => i !== idx));
                 setImgRotations((prev) => prev.filter((_, i) => i !== idx));
               }}
@@ -783,30 +818,32 @@ export const PdfToolsWorkspace: React.FC = () => {
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold">Tool Settings</h3>
-            <div className="inline-flex rounded-lg bg-[#ecf0f5] p-0.5 text-[11px] font-semibold dark:bg-slate-800" role="group" aria-label="Settings complexity mode">
-              <button
-                type="button"
-                onClick={() => setSettingsMode("simple")}
-                className={`rounded-md px-2 py-1 transition ${
-                  settingsMode === "simple"
-                    ? "bg-[#0463c2] text-white shadow-sm"
-                    : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
-                }`}
-              >
-                Simple
-              </button>
-              <button
-                type="button"
-                onClick={() => setSettingsMode("advanced")}
-                className={`rounded-md px-2 py-1 transition ${
-                  settingsMode === "advanced"
-                    ? "bg-[#0463c2] text-white shadow-sm"
-                    : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
-                }`}
-              >
-                Advanced
-              </button>
-            </div>
+            {(selectedTool.id === "pdf-to-word" || selectedTool.id === "compress") && (
+              <div className="inline-flex rounded-lg bg-[#ecf0f5] p-0.5 text-[11px] font-semibold dark:bg-slate-800" role="group" aria-label="Settings complexity mode">
+                <button
+                  type="button"
+                  onClick={() => setSettingsMode("simple")}
+                  className={`rounded-md px-2 py-1 transition ${
+                    settingsMode === "simple"
+                      ? "bg-[#0463c2] text-white shadow-sm"
+                      : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
+                  }`}
+                >
+                  Simple
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsMode("advanced")}
+                  className={`rounded-md px-2 py-1 transition ${
+                    settingsMode === "advanced"
+                      ? "bg-[#0463c2] text-white shadow-sm"
+                      : "text-slate-600 hover:text-[#0d4073] dark:text-slate-300"
+                  }`}
+                >
+                  Advanced
+                </button>
+              </div>
+            )}
           </div>
 
           {BATCH_CAPABLE_TOOLS.has(selectedTool.id) && files.length > 1 && (
@@ -822,18 +859,58 @@ export const PdfToolsWorkspace: React.FC = () => {
           )}
 
           {selectedTool.id === "compress" && (
-            <label className="block text-xs font-medium">
-              Compression Level
-              <select
-                value={quality}
-                onChange={(e) => setQuality(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
-              >
-                <option value="high">High Compression (downsample images ~96 DPI)</option>
-                <option value="recommended">Recommended (balanced ~144 DPI)</option>
-                <option value="low">Low Compression (lossless deflate)</option>
-              </select>
-            </label>
+            settingsMode === "simple" ? (
+              <label className="block text-xs font-medium">
+                Compression Level
+                <select
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
+                >
+                  <option value="high">High Compression (downsample images ~96 DPI)</option>
+                  <option value="recommended">Recommended (balanced ~144 DPI)</option>
+                  <option value="low">Low Compression (lossless deflate)</option>
+                </select>
+              </label>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <label className="block font-medium">
+                  Target Image Resolution ({compressDpi} DPI)
+                  <input
+                    type="range"
+                    min={72}
+                    max={200}
+                    step={12}
+                    value={compressDpi}
+                    onChange={(e) => setCompressDpi(Number(e.target.value))}
+                    className="mt-1 w-full"
+                  />
+                  <span className="mt-0.5 block text-[11px] text-slate-400">
+                    Lower DPI yields smaller files; higher DPI preserves sharper images.
+                  </span>
+                </label>
+                <label className="block font-medium">
+                  JPEG Image Quality ({compressJpegQuality}%)
+                  <input
+                    type="range"
+                    min={35}
+                    max={95}
+                    step={5}
+                    value={compressJpegQuality}
+                    onChange={(e) => setCompressJpegQuality(Number(e.target.value))}
+                    className="mt-1 w-full"
+                  />
+                </label>
+                <label className="flex items-center gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={compressStripStreams}
+                    onChange={(e) => setCompressStripStreams(e.target.checked)}
+                  />
+                  Deep clean &amp; strip unused PDF objects
+                </label>
+              </div>
+            )
           )}
 
           {selectedTool.id === "pdf-to-word" && (
@@ -1224,8 +1301,7 @@ export const PdfToolsWorkspace: React.FC = () => {
                   : "Working on your document…"
               }
               onCancel={() => {
-                cancelledRef.current = true;
-                setPhase("configure");
+                clearActiveRun();
               }}
             />
           )}

@@ -331,8 +331,8 @@ export interface BatchStatus {
   queued_files: number;
   total_bytes: number;
   output_bytes: number;
-  created_at: number;
-  expires_at: number;
+  created_at: string | number;
+  expires_at: string | number;
   zip_download_url?: string | null;
   report_download_url?: string | null;
   items: BatchItemStatus[];

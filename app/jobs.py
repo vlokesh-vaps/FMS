@@ -54,6 +54,18 @@ class JobStore:
         except Exception:
             pass
 
+    def _load_from_disk(self, job_id: str) -> Job | None:
+        path = self._job_path(job_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            job = Job(**data)
+            self.jobs[job.id] = job
+            return job
+        except Exception:
+            return None
+
     async def create(self, tool: str, original_bytes: int = 0) -> Job:
         job = Job(
             id=secrets.token_urlsafe(12),
@@ -67,19 +79,15 @@ class JobStore:
         return job
 
     def get(self, job_id: str) -> Job | None:
-        job = self.jobs.get(job_id)
-        if job is not None:
-            return job
-        path = self._job_path(job_id)
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                job = Job(**data)
-                self.jobs[job.id] = job
-                return job
-            except Exception:
-                return None
-        return None
+        cached = self.jobs.get(job_id)
+        # In multi-worker deployments, another worker may advance a queued/processing job
+        # on disk after this worker cached an earlier snapshot. Always reload non-terminal jobs.
+        if cached is not None and cached.status in {"completed", "failed"}:
+            return cached
+        loaded = self._load_from_disk(job_id)
+        if loaded is not None:
+            return loaded
+        return cached
 
     def delete(self, job_id: str) -> None:
         self.jobs.pop(job_id, None)

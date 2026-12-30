@@ -36,7 +36,7 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [pdfIframeUrl, setPdfIframeUrl] = useState<string | null>(null);
   const [data, setData] = useState<UniversalPreviewResult | null>(null);
   const [password, setPassword] = useState("");
   const [pageNum, setPageNum] = useState(1);
@@ -54,23 +54,18 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
 
   useEffect(() => {
     if (!target) {
-      if (pdfBlobUrl) URL.revokeObjectURL(pdfBlobUrl);
-      setPdfBlobUrl(null);
+      setPdfIframeUrl(null);
       setData(null);
       setError("");
       return;
     }
 
     let cancelled = false;
-    let localBlobUrl: string | null = null;
 
     const load = async () => {
       setError("");
       setData(null);
-      if (pdfBlobUrl) {
-        URL.revokeObjectURL(pdfBlobUrl);
-        setPdfBlobUrl(null);
-      }
+      setPdfIframeUrl(null);
       setBusy(true);
       try {
         const names = target.resultNames || [];
@@ -95,13 +90,15 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
         if (isPdf && !target.isEncryptedPdf) {
           const directUrl = itemUrls[activeIndex] || target.downloadUrl;
           if (directUrl) {
-            const res = await fetch(directUrl);
-            if (!res.ok) throw new Error("Could not load PDF preview.");
-            const blob = await res.blob();
-            if (cancelled) return;
-            localBlobUrl = URL.createObjectURL(blob);
-            setPdfBlobUrl(localBlobUrl);
-            setData({ type: "pdf_iframe" });
+            // Point the iframe to the HTTP inline endpoint so the browser's built-in
+            // PDF viewer uses the real document filename instead of a random blob UUID.
+            const inlineUrl = new URL(directUrl, window.location.origin);
+            inlineUrl.searchParams.set("inline", "1");
+            const finalUrl = `${inlineUrl.pathname}${inlineUrl.search}`;
+            if (!cancelled) {
+              setPdfIframeUrl(finalUrl);
+              setData({ type: "pdf_iframe" });
+            }
             return;
           }
         }
@@ -121,7 +118,6 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
     void load();
     return () => {
       cancelled = true;
-      if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
     };
   }, [target, activeIndex]);
 
@@ -219,12 +215,24 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
         </div>
       )}
 
-      {!loading && data?.type === "pdf_iframe" && pdfBlobUrl && (
-        <iframe
-          src={pdfBlobUrl}
-          title={resultNames[activeIndex] || "PDF Output Preview"}
-          className="h-[460px] w-full rounded-xl border border-slate-200 bg-white dark:border-slate-800"
-        />
+      {!loading && data?.type === "pdf_iframe" && pdfIframeUrl && (
+        <div className="space-y-2">
+          <iframe
+            src={pdfIframeUrl}
+            title={resultNames[activeIndex] || "PDF Output Preview"}
+            className="h-[460px] w-full rounded-xl border border-slate-200 bg-white dark:border-slate-800"
+          />
+          <div className="flex justify-end">
+            <a
+              href={pdfIframeUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[11px] font-semibold text-[#0463c2] hover:underline dark:text-sky-300"
+            >
+              Open PDF in new tab
+            </a>
+          </div>
+        </div>
       )}
 
       {!loading && data?.type === "pdf_encrypted" && (
@@ -315,28 +323,34 @@ export const OutputPreviewPanel: React.FC<OutputPreviewPanelProps> = ({
           {data.sheets.map((sh) => (
             <div key={sh.title} className="space-y-1.5">
               <span className="text-[11px] font-bold uppercase text-slate-500">{sh.title}</span>
-              <div className="max-h-60 overflow-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <table className="w-full border-collapse text-left text-[11px]">
-                  <tbody>
-                    {sh.rows.map((row, ri) => (
-                      <tr
-                        key={ri}
-                        className={
-                          ri === 0
-                            ? "bg-slate-100 font-semibold dark:bg-slate-800"
-                            : "border-t border-slate-100 dark:border-slate-800"
-                        }
-                      >
-                        {row.map((cell, ci) => (
-                          <td key={ci} className="border-r border-slate-100 px-2 py-1 dark:border-slate-800">
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {sh.rows.length === 0 ? (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  No table rows or selectable text found in this sheet. If this PDF is scanned, enable <strong>OCR (Scanned)</strong> mode and convert again.
+                </div>
+              ) : (
+                <div className="max-h-60 overflow-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                  <table className="w-full border-collapse text-left text-[11px]">
+                    <tbody>
+                      {sh.rows.map((row, ri) => (
+                        <tr
+                          key={ri}
+                          className={
+                            ri === 0
+                              ? "bg-slate-100 font-semibold dark:bg-slate-800"
+                              : "border-t border-slate-100 dark:border-slate-800"
+                          }
+                        >
+                          {row.map((cell, ci) => (
+                            <td key={ci} className="border-r border-slate-100 px-2 py-1 dark:border-slate-800">
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           ))}
         </div>

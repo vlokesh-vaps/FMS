@@ -6,6 +6,7 @@ import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 import warnings
 
 try:
@@ -50,6 +51,15 @@ storage = build_storage(settings)
 jobs = JobStore(storage, settings)
 batch_manager = BatchManager(storage, settings)
 monitor = get_monitor(settings)
+
+
+def _content_disposition(filename: str, inline: bool = False) -> str:
+    """Build an RFC 5987 Content-Disposition header safe for spaces, parentheses, and Unicode."""
+    disp = "inline" if inline else "attachment"
+    clean = re.sub(r'[\r\n"]+', "_", Path(filename or "download").name).strip() or "download"
+    ascii_fallback = clean.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    encoded = quote(clean, safe="()!#$&+-.^_`|~")
+    return f'{disp}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 def _resolve_tenant_id(request: Request) -> str:
@@ -248,6 +258,9 @@ async def create_job(
     page_numbers: str | None = Form(None),
     per_page_rotations: str = Form(""),
     quality: str = Form("recommended"),
+    target_dpi: int | None = Form(None),
+    jpeg_quality: int | None = Form(None),
+    strip_streams: bool = Form(True),
     password: str = Form(""),
     page_order: str = Form(""),
     rotations: str = Form(""),
@@ -361,7 +374,16 @@ async def create_job(
         parsed_per_page = json.loads(per_page_rotations) if per_page_rotations else None
         operation, payload = lambda data: rotate(data, degrees, page_numbers, parsed_per_page), contents[0]
     elif tool == "compress":
-        operation, payload = lambda data: compress(data, quality), contents[0]
+        operation, payload = (
+            lambda data: compress(
+                data,
+                quality,
+                target_dpi=target_dpi,
+                jpeg_quality=jpeg_quality,
+                strip_streams=strip_streams,
+            ),
+            contents[0],
+        )
     elif tool == "organize":
         try:
             order = [int(item.strip()) for item in page_order.split(",") if item.strip()]
@@ -619,7 +641,16 @@ def _build_single_file_operation(tool: str, filename: str, data: bytes, opts: di
     if tool == "rotate":
         return lambda _: rotate(data, int(opts.get("degrees", 90)), opts.get("page_numbers"), opts.get("per_page_rotations"))
     if tool == "compress":
-        return lambda _: compress(data, str(opts.get("quality", "recommended")))
+        tdpi = int(opts["target_dpi"]) if opts.get("target_dpi") not in (None, "") else None
+        jq = int(opts["jpeg_quality"]) if opts.get("jpeg_quality") not in (None, "") else None
+        strip = bool(opts.get("strip_streams", True))
+        return lambda _: compress(
+            data,
+            str(opts.get("quality", "recommended")),
+            target_dpi=tdpi,
+            jpeg_quality=jq,
+            strip_streams=strip,
+        )
     if tool == "pdf-to-word":
         return lambda _: pdf_to_docx(
             data,
@@ -815,6 +846,9 @@ async def create_batch(
     merge_ranges: bool = Form(False),
     degrees: int = Form(90),
     quality: str = Form("recommended"),
+    target_dpi: int | None = Form(None),
+    jpeg_quality: int | None = Form(None),
+    strip_streams: bool = Form(True),
     password: str = Form(""),
     dpi: int = Form(150),
     image_format: str = Form("jpg"),
@@ -883,6 +917,9 @@ async def create_batch(
         "merge_ranges": merge_ranges,
         "degrees": degrees,
         "quality": quality,
+        "target_dpi": target_dpi,
+        "jpeg_quality": jpeg_quality,
+        "strip_streams": strip_streams,
         "password": password,
         "dpi": dpi,
         "image_format": image_format,
@@ -1002,6 +1039,7 @@ async def download_batch_item_result(
     task_id: str,
     request: Request,
     index: int = 0,
+    inline: bool = False,
     dt: str | None = None,
 ):
     batch = await batch_manager.get_batch(batch_id, _resolve_tenant_id(request))
@@ -1016,7 +1054,7 @@ async def download_batch_item_result(
     return StreamingResponse(
         stream,
         media_type=item.result_types[index],
-        headers={"Content-Disposition": f'attachment; filename="{item.result_names[index]}"'},
+        headers={"Content-Disposition": _content_disposition(item.result_names[index], inline=inline)},
     )
 
 
@@ -1115,7 +1153,7 @@ async def get_job(job_id: str):
 
 
 @app.get("/api/v1/jobs/{job_id}/result")
-async def get_result(job_id: str):
+async def get_result(job_id: str, inline: bool = False):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Job not found")
@@ -1123,7 +1161,11 @@ async def get_result(job_id: str):
         raise HTTPException(409, "Job is not complete")
     if len(job.result_keys) == 1:
         stream = storage.open(job.result_keys[0])
-        return StreamingResponse(stream, media_type=job.result_types[0], headers={"Content-Disposition": f'attachment; filename="{job.result_names[0]}"'})
+        return StreamingResponse(
+            stream,
+            media_type=job.result_types[0],
+            headers={"Content-Disposition": _content_disposition(job.result_names[0], inline=inline)},
+        )
     # Multiple split results are returned as a ZIP without persisting another copy.
     archive = io.BytesIO()
     import zipfile
@@ -1133,7 +1175,7 @@ async def get_result(job_id: str):
             with storage.open(key) as stream:
                 zipped.writestr(name, stream.read())
     archive.seek(0)
-    return StreamingResponse(archive, media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="results.zip"'})
+    return StreamingResponse(archive, media_type="application/zip", headers={"Content-Disposition": _content_disposition("results.zip", inline=False)})
 
 
 @app.get("/api/v1/jobs/{job_id}/result/{index}")
@@ -1142,7 +1184,11 @@ async def get_result_item(job_id: str, index: int):
     if not job or job.status != "completed" or index < 0 or index >= len(job.result_keys):
         raise HTTPException(404, "Result not found")
     stream = storage.open(job.result_keys[index])
-    return StreamingResponse(stream, media_type=job.result_types[index], headers={"Content-Disposition": f'inline; filename="{job.result_names[index]}"'})
+    return StreamingResponse(
+        stream,
+        media_type=job.result_types[index],
+        headers={"Content-Disposition": _content_disposition(job.result_names[index], inline=True)},
+    )
 
 
 @app.get("/api/v1/jobs/{job_id}/preview")

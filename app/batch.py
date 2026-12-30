@@ -144,23 +144,28 @@ class BatchManager:
         safe_id = self._safe_id(batch_id)
         if not safe_id:
             return None
-        rec = self._batches.get(safe_id)
-        if rec is None and self._redis is not None:
+        cached = self._batches.get(safe_id)
+        rec = cached
+        # In multi-worker deployments, another worker may update batch progress or retry items
+        # in Redis/disk. Always refresh non-settled cached batches (and honor newer snapshots).
+        needs_refresh = cached is None or cached.status in {"queued", "processing", "partial", "failed"}
+        if needs_refresh and self._redis is not None:
             try:
                 raw = await self._redis.get(f"paperforge:batch:{safe_id}")
                 if raw:
                     rec = BatchRecord.from_dict(json.loads(raw))
                     self._batches[safe_id] = rec
+                    needs_refresh = False
             except Exception:
                 pass
-        if rec is None:
+        if needs_refresh:
             path = self._batch_path(safe_id)
             if path.is_file():
                 try:
                     rec = BatchRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
                     self._batches[safe_id] = rec
                 except Exception:
-                    return None
+                    rec = cached
         if rec is None:
             return None
         if tenant_id and rec.tenant_id != "public" and rec.tenant_id != tenant_id:
@@ -230,11 +235,16 @@ class BatchManager:
                 if it.status == "completed"
                 else []
             )
+            previewable_exts = {
+                ".pdf", ".docx", ".xlsx", ".pptx",
+                ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+                ".zip", ".txt", ".csv", ".md", ".json",
+            }
             item_dict["preview_url"] = (
                 f"/api/v1/batches/{batch.batch_id}/items/{it.task_id}/preview?dt={dt}"
                 if it.status == "completed"
                 and it.result_names
-                and Path(it.result_names[0]).suffix.lower() in {".pdf", ".docx", ".xlsx", ".pptx"}
+                and Path(it.result_names[0]).suffix.lower() in previewable_exts
                 else None
             )
             items_out.append(item_dict)

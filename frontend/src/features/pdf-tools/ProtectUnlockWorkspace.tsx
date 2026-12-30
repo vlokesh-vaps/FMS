@@ -171,19 +171,22 @@ export const ProtectUnlockWorkspace: React.FC<Props> = ({ mode, initialFile, onB
               outputFilename={job.result_names?.[0]}
               processedSizeBytes={job.result_bytes}
               downloadHref={job.download_url}
-              onPreview={() =>
-                setResultPreview((prev) =>
-                  prev
-                    ? null
-                    : {
-                        previewUrl: `/api/v1/jobs/${job.id}/preview`,
-                        downloadUrl: job.download_url,
-                        resultNames: job.result_names,
-                        resultTypes: job.result_types,
-                        itemUrls: job.item_urls,
-                        isEncryptedPdf: mode === "protect",
-                      }
-                )
+              onPreview={
+                mode === "protect"
+                  ? undefined
+                  : () =>
+                      setResultPreview((prev) =>
+                        prev
+                          ? null
+                          : {
+                              previewUrl: `/api/v1/jobs/${job.id}/preview`,
+                              downloadUrl: job.download_url,
+                              resultNames: job.result_names,
+                              resultTypes: job.result_types,
+                              itemUrls: job.item_urls,
+                              isEncryptedPdf: false,
+                            }
+                      )
               }
               onProcessAnother={() => {
                 setResultPreview(null);

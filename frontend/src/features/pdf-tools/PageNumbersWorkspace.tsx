@@ -32,8 +32,8 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
   const [resultPreview, setResultPreview] = useState<PreviewTarget | null>(null);
 
   const [position, setPosition] = useState("bottom-center");
-  const [startNumber, setStartNumber] = useState(1);
-  const [startPage, setStartPage] = useState(1);
+  const [startNumber, setStartNumber] = useState("1");
+  const [startPage, setStartPage] = useState("1");
   const [endPage, setEndPage] = useState<string>("");
   const [skipFirst, setSkipFirst] = useState(false);
   const [ranges, setRanges] = useState("");
@@ -70,8 +70,20 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
       });
   }, [file]);
 
+  const parsedStartNum = Math.max(1, parseInt(startNumber, 10) || 1);
+  const parsedFromPage = parseInt(startPage, 10) || 1;
+  const parsedToPage = endPage.trim() ? parseInt(endPage, 10) : pageCount;
+  const rangeError =
+    !ranges.trim() && pageCount > 0
+      ? parsedFromPage < 1 || parsedFromPage > pageCount
+        ? `From Page must be between 1 and ${pageCount}.`
+        : !parsedToPage || parsedToPage < parsedFromPage || parsedToPage > pageCount
+        ? `To Page must be between ${parsedFromPage} and ${pageCount}.`
+        : ""
+      : "";
+
   const previewLabel = () => {
-    const num = startNumber + previewIdx;
+    const num = parsedStartNum + previewIdx;
     if (numberFormat === "01") return String(num).padStart(2, "0");
     if (numberFormat === "page_x") return `Page ${num}`;
     if (numberFormat === "page_x_of_y") return `Page ${num} of ${pageCount || 10}`;
@@ -80,6 +92,11 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
 
   const handleApply = async () => {
     if (!file) return;
+    if (rangeError) {
+      setError(rangeError);
+      setPhase("error");
+      return;
+    }
     setPhase("processing");
     setUploadPct(0);
     setBackendPct(null);
@@ -87,11 +104,11 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
     try {
       const form = new FormData();
       form.append("files", file);
-      form.append("start_number", String(startNumber));
+      form.append("start_number", String(parsedStartNum));
       form.append("number_position", position);
       form.append("number_format", numberFormat);
-      form.append("start_page", String(startPage));
-      if (endPage) form.append("end_page", endPage);
+      form.append("start_page", String(parsedFromPage));
+      if (endPage.trim()) form.append("end_page", String(parsedToPage));
       form.append("skip_first", String(skipFirst));
       if (ranges.trim()) form.append("ranges", ranges.trim());
       form.append("font_family", fontFamily);
@@ -219,17 +236,22 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
           <div className="grid grid-cols-3 gap-2">
             <label className="block text-xs font-medium">
               Start #
-              <input type="number" min={1} value={startNumber} onChange={(e) => setStartNumber(Number(e.target.value) || 1)} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+              <input type="number" min={1} value={startNumber} onChange={(e) => setStartNumber(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
             </label>
             <label className="block text-xs font-medium">
               From Page
-              <input type="number" min={1} value={startPage} onChange={(e) => setStartPage(Number(e.target.value) || 1)} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+              <input type="number" min={1} max={pageCount || undefined} value={startPage} onChange={(e) => setStartPage(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
             </label>
             <label className="block text-xs font-medium">
               To Page
-              <input type="number" min={1} value={endPage} onChange={(e) => setEndPage(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+              <input type="number" min={1} max={pageCount || undefined} value={endPage} onChange={(e) => setEndPage(e.target.value)} placeholder={pageCount ? String(pageCount) : ""} className="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
             </label>
           </div>
+          {rangeError && (
+            <p className="rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+              {rangeError}
+            </p>
+          )}
 
           <label className="flex items-center gap-2 text-xs font-medium">
             <input type="checkbox" checked={skipFirst} onChange={(e) => setSkipFirst(e.target.checked)} />
@@ -278,9 +300,9 @@ export const PageNumbersWorkspace: React.FC<Props> = ({ initialFile, onBack, onC
 
           <button
             type="button"
-            disabled={!file || phase === "processing"}
+            disabled={!file || phase === "processing" || Boolean(rangeError)}
             onClick={handleApply}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Hash className="h-4 w-4" /> ADD PAGE NUMBERS
           </button>
